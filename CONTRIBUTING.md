@@ -17,6 +17,14 @@ billing or quality improvement.
 Security reports go to the address in [SECURITY.md](SECURITY.md), never to an
 issue or pull request.
 
+## Source code comments
+
+Humans and agents write self-documenting code. Use clear names and small,
+focused functions instead of adding comments that only explain the code.
+This convention applies only to new, inert source comments. Keep existing
+comments in place. Preserve and add annotations when an interpreter, parser,
+or tool relies on them, including build directives, lint pragmas, and CI markers.
+
 ## Local dev loop
 
 Setup, the development runtime build and `claude plugin validate` are in the [README's Development section](README.md#development). The loop itself:
