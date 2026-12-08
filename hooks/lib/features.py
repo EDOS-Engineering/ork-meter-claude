@@ -73,6 +73,8 @@ LEVERS = {
     "trim": {
         "opt_outs": ("ORK_METER_TRIM",),
         "tunables": {
+            # Off by default (CTO decision, 2026-12-02): MCP optimizations are turned on per client, by the
+            # signed lever policy (tunables["trim.record_handles"] = 1) or the person's own on spelling.
             "record_handles": Tunable("ORK_METER_RECORD_HANDLES", 0, 0, "switch"),
             "budget_bash": Tunable("ORK_METER_TRIM_BUDGET_BASH", 12 * KIB, KIB, "bytes"),
             "budget_read": Tunable("ORK_METER_TRIM_BUDGET_READ", 24 * KIB, KIB, "bytes"),
@@ -161,8 +163,9 @@ def _setting_kinds():
 
     ``opt_out``: an off spelling turns something off (lever opt-outs, and a
     tunable whose off spelling means unset: never stop); ``opt_in``:
-    anything but an on spelling keeps it off (lever opt-ins, and ``switch``
-    tunables); ``tunable``: a number that tunes a lever; ``mode`` and
+    anything but an on spelling keeps it off (lever opt-ins), or an on/off
+    control with a default of its own (``switch`` tunables, which
+    ``value`` reads and which may default on); ``tunable``: a number that tunes a lever; ``mode`` and
     ``retention``. A project may only turn things off (hooks/lib/
     project_env.py), and a pin missing a switch reads it off
     (hooks/lib/policy.py ``adapt``): both follow this one table."""

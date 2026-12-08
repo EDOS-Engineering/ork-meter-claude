@@ -1,6 +1,7 @@
 """SessionEnd hook: delete delta bases, apply tool-output retention
-(hooks/lib/retention.py), publish levers and write the session's savings
-summary.
+(hooks/lib/retention.py), publish levers and the session's savings totals for
+the runtime to upload (hooks/lib/savings_publish.py), and write the session's
+savings summary.
 
 Writes the session store's ``session-summary.json`` (0600): the ledger summary
 (``ledger.summarise``, estimates) and the session's measured token usage from
@@ -60,6 +61,10 @@ def handle(ctx):
         features.write_features_file(ctx.env, session_id=ctx.payload.get("session_id"), ended=True)
     except OSError:
         pass
+    # The session's final savings totals, for the runtime to upload
+    # (hooks/lib/savings_publish.py); before the transcript scan, which may
+    # use up the shared SessionEnd budget.
+    ctx.publish_savings(force=True)
     store = ctx.store()
     summary = build(ctx.payload, store, deadline, env=ctx.env)
     summary["session_policy_sha256"] = ctx.session_policy_sha256

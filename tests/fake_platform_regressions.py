@@ -120,6 +120,24 @@ class FakePlatformWire(unittest.TestCase):
         self.assertEqual(sorted(entitlement), ["checked_at", "optimize", "state", "until"])
         self.assertEqual(self.call("GET", "/v1/entitlement", None, "Collector omc_" + "A" * 43)[0], 403)
 
+    def test_savings_ledger_contract(self):
+        _, auth, _ = self.pair()
+        upload = {"plugin": "claude", "plugin_version": "0.5.11", "session_sha256": "e" * 64, "day": "2026-11-30",
+                  "kinds": {"trim": {"count": 2, "bytes_avoided": 8000, "est_tokens_avoided": 2000}},
+                  "estimate_basis": "4 bytes per token"}
+        answer = lambda body: self.call("POST", "/v1/plus/savings", json.dumps(body), auth)
+        self.assertEqual(json.loads(answer(upload)[2]), {"recorded": True})
+        self.assertEqual(json.loads(answer(upload)[2]), {"recorded": False})
+        grown = dict(upload, kinds={"trim": {"count": 3, "bytes_avoided": 9000, "est_tokens_avoided": 2250},
+                                    "dedupe": {"count": 1, "bytes_avoided": 400, "est_tokens_avoided": 100}})
+        self.assertEqual(json.loads(answer(grown)[2]), {"recorded": True})
+        self.assertEqual(answer(upload)[0], 409)
+        self.assertEqual(answer(dict(upload, kinds={"trim": grown["kinds"]["trim"]}))[0], 409)   # a kind dropped
+        self.assertEqual(answer(dict(upload, path="/tmp/x"))[0], 400)
+        self.assertEqual(answer(dict(upload, plugin="codex"))[0], 400)
+        self.assertEqual(answer(dict(upload, estimate_basis="tiktoken"))[0], 400)
+        self.assertEqual(self.call("POST", "/v1/plus/savings", json.dumps(upload), "Collector omc_" + "A" * 43)[0], 403)
+
     def test_failure_modes(self):
         _, auth, _ = self.pair()
         event = json.dumps({"id": "claude-observed-" + "d" * 32, "source": "claude"})

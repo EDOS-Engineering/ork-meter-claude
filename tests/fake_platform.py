@@ -20,6 +20,7 @@ body is kept in ``requests`` so the suite can scan it for canaries.
 denied, as for a revoked or expired credential), "lose_reply" (commit, then
 drop the connection without answering, once per observation or event ID),
 "reject_first_event" (422 for the first event ID it sees, forever).
+``POST /v1/plus/savings`` honours the savings ledger contract (#411).
 
 ``make_ca`` / ``leaf_context`` create the CA and the server certificate with
 openssl. Nothing here installs a CA: the connected-failure CI job does, on
@@ -47,6 +48,18 @@ CLAIM_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 SLOW = 30
 # collectorpairing.Scope; the receipt keys of localpairing/claim.go.
 SCOPE = "usage:ingest"
+
+
+SAVINGS_MEMBERS = {"plugin", "plugin_version", "session_sha256", "day", "kinds", "estimate_basis"}
+SAVINGS_TOTALS = {"count", "bytes_avoided", "est_tokens_avoided"}
+
+
+def _unique(pairs):
+    """A JSON object hook refusing duplicate members, as the strict decoder does."""
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate member")
+    return dict(pairs)
 
 
 # --- TLS -------------------------------------------------------------------
@@ -149,6 +162,7 @@ class FakePlatform:
         self.grants = {}             # id -> receipt dict (claim replays return the same)
         self.observations = {}       # observation id -> body (one stored copy each)
         self.events = {}             # event id -> body
+        self.savings = {}            # (credential id, day, session_sha256) -> upload dict
         self.attempts = {"observation": [], "event": []}   # ids of every upload attempt, any mode
         self.lost = set()
         self.rejected = None
@@ -205,7 +219,7 @@ class FakePlatform:
         if method == "GET" and path == "/auth/config":
             # pluginruntime/platform.go CheckPlatform; httpapi/public.go:46.
             return 200, {key: True for key in ("plugin_return", "plugin_return_bound", "collector_pairing",
-                                               "collector_ingestion", "native_observations")}, {}
+                                               "collector_ingestion", "native_observations", "plus_savings")}, {}
         if method == "POST" and path == "/v1/collectors/claim":
             return self.claim(headers, body)
         identifier = self.credential(headers, "Collector")
@@ -227,7 +241,41 @@ class FakePlatform:
             return self.store("observation", self.observations, body)
         if method == "POST" and path == "/v1/collectors/events":
             return self.store("event", self.events, body)
+        if method == "POST" and path == "/v1/plus/savings":
+            return self.record_savings(identifier, body)
         return 404, {"error": "not found"}, {}
+
+    def record_savings(self, identifier, body):
+        """httpapi/plus_savings.go and plussavings (ork-meter): exactly six
+        members, plugin "claude" for this credential, the fixed basis, 1 to 32
+        kinds of exactly three non-negative integers; the row per (credential,
+        day, session) is replaced by a superset, an identical upload is a
+        replay ({"recorded": false}) and lower totals are 409."""
+        invalid = (400, {"error": "invalid savings upload"}, {})
+        try:
+            upload = json.loads(body, object_pairs_hook=_unique)
+        except ValueError:
+            return invalid
+        if (not isinstance(upload, dict) or set(upload) != SAVINGS_MEMBERS or upload["plugin"] != "claude"
+                or upload["estimate_basis"] != "4 bytes per token"
+                or not isinstance(upload["session_sha256"], str) or len(upload["session_sha256"]) != 64
+                or not isinstance(upload["kinds"], dict) or not 1 <= len(upload["kinds"]) <= 32):
+            return invalid
+        for totals in upload["kinds"].values():
+            if (not isinstance(totals, dict) or set(totals) != SAVINGS_TOTALS
+                    or any(type(v) is not int or v < 0 for v in totals.values())):
+                return invalid
+        key = (identifier, upload["day"], upload["session_sha256"])
+        stored = self.savings.get(key)
+        if stored is not None:
+            if stored["kinds"] == upload["kinds"]:
+                return 200, {"recorded": False}, {}
+            for kind, was in stored["kinds"].items():
+                now_ = upload["kinds"].get(kind)
+                if now_ is None or any(now_[k] < was[k] for k in SAVINGS_TOTALS):
+                    return 409, {"error": "stored savings totals are higher; the stored row is kept"}, {}
+        self.savings[key] = upload
+        return 200, {"recorded": True}, {}
 
     def renew_grant(self, identifier, grant, body):
         """httpapi/collector_usage.go renewCollector: body exactly {}; extend
