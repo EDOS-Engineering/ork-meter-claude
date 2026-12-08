@@ -31,6 +31,9 @@ never writes to stdout itself. hooks/lib/run.py loads the module and calls
   ``EMIT_LIMIT_FROM_LAUNCH`` after hooks/py.sh started, when it passed a
   plausible launch time (``launch_age``), else ``EMIT_LIMIT`` after run.py
   started;
+* savings: after rows are committed the session's cumulative per-kind
+  totals are published for the runtime to upload, at most once a minute
+  (``Context.publish_savings``, hooks/lib/savings_publish.py);
 * emission: the reply must pass ``circuit.validate_reply`` and the offline
   token gate; the builders below are the only place reply JSON is spelled
   out. Ledger rows from ``ctx.record`` are staged and committed only after
@@ -159,9 +162,11 @@ class Context:
         rows = [row for row in self._pending_records if emitted or
                 (row.get("kind") in ledger.KINDS and ledger.KINDS[row["kind"]].counts == "count")]
         self._pending_records = []
+        written = 0
         for index, row in enumerate(rows):
             try:
                 ledger.append(self.store(), row)
+                written += 1
             except Exception as exc:
                 # A failed accounting store cannot withdraw emitted data.
                 try:
@@ -170,6 +175,18 @@ class Context:
                 except Exception:
                     pass
                 break
+        return written
+
+    def publish_savings(self, force=False):
+        """Hand the session's cumulative savings totals to the runtime
+        (hooks/lib/savings_publish.py): at most once a minute while the
+        ledger grows, always with ``force`` (SessionEnd). Never raises."""
+        try:
+            import savings_publish
+            return savings_publish.publish(self.env, self.store(), self.payload.get("session_id"),
+                                           features.plugin_version(self.env), force=force)
+        except Exception:
+            return False
 
 
 def updated_tool_output(event, updated, additional_context=None):
@@ -310,7 +327,9 @@ def run(events, handler, feature=None, budget=DEFAULT_BUDGET, reducer=None, want
             telemetry.row['effects']['input_updated'] = 'updatedInput' in specific
         elif ctx.telemetry_effect:
             telemetry.row.update(decision='applied', reason='local-effect-without-reply')
-        ctx.commit_records(emitted)
+        if ctx.commit_records(emitted):
+            # Files only; the runtime uploads (savings_publish.py).
+            ctx.publish_savings()
     except Exception:
         if telemetry is not None:
             telemetry.row.update(decision='failed', reason='runtime-exception')

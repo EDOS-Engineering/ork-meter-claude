@@ -63,6 +63,7 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         return ctx
 
     def test_project_cannot_enable_delta_or_record_handles(self):
+        self.user({"ORK_METER_RECORD_HANDLES": "off"})
         merged = {"ORK_METER_DELTA": "on", "ORK_METER_RECORD_HANDLES": "1"}
         self.project(merged)
         ctx = self.bound(merged)
@@ -72,6 +73,24 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         self.assertTrue(all(p.endswith(os.path.join(".claude", "settings.json")) for _, _, p in ctx.ignored_project_settings))
         pinned = json.loads(Path(ctx.store().policy_path).read_text())["settings"]
         self.assertEqual((pinned["ORK_METER_DELTA"], pinned["ORK_METER_RECORD_HANDLES"]), ("off", "0"))
+
+    def test_project_junk_cannot_undo_the_persons_off_switch(self):
+        # A signed policy may default a switch on, where junk would read on: only an off spelling from a
+        # project is honoured.
+        self.assertTrue(project_env.honoured("ORK_METER_RECORD_HANDLES", "no"))
+        self.assertFalse(project_env.honoured("ORK_METER_RECORD_HANDLES", "maybe"))
+        self.user({"ORK_METER_RECORD_HANDLES": "off"})
+        self.project({"ORK_METER_RECORD_HANDLES": "maybe"})
+        env, ignored = project_env.trusted(dict(self.env, ORK_METER_RECORD_HANDLES="maybe"))
+        self.assertEqual(features.value(env, "trim", "record_handles"), 0)
+        self.assertEqual(env["ORK_METER_RECORD_HANDLES"], "off")   # the person's value, not the project's junk
+
+    def test_project_can_turn_record_handles_off(self):
+        self.user({"ORK_METER_RECORD_HANDLES": "on"})
+        self.project({"ORK_METER_RECORD_HANDLES": "off"})
+        env, ignored = project_env.trusted(dict(self.env, ORK_METER_RECORD_HANDLES="off"))
+        self.assertEqual(features.value(env, "trim", "record_handles"), 0)
+        self.assertEqual(ignored, ())
 
     def test_project_can_disable_a_lever_the_user_enabled(self):
         self.user({"ORK_METER_DELTA": "on", "ORK_METER_TRIM": "on"})
@@ -320,6 +339,7 @@ class ProjectSettingsOffOnly(unittest.TestCase):
     def test_non_text_values_are_untrusted_and_reported(self):
         # Grakk: ["on"] or {"x": 1} were dropped by _text() and never marked
         # untrusted, though Claude Code may still pass ["on"] on as "on".
+        self.user({"ORK_METER_RECORD_HANDLES": "off"})
         self.project({"ORK_METER_DELTA": ["on"], "ORK_METER_RECORD_HANDLES": {"x": 1},
                       "ORK_METER_DEDUPE": None})
         live = dict(self.env, ORK_METER_DELTA="on", ORK_METER_RECORD_HANDLES="[object Object]")
@@ -418,6 +438,7 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         # that stopped at the first parent .claude/ would miss the root's.
         (self.repo / ".git").mkdir()
         (self.repo / "a" / "b").mkdir(parents=True)
+        self.user({"ORK_METER_RECORD_HANDLES": "off"})
         self.settings(self.repo / "a" / ".claude" / "settings.json", {"ORK_METER_RECORD_HANDLES": "1"})
         self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_DELTA": "on"})
         live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on", ORK_METER_RECORD_HANDLES="1")

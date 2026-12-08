@@ -167,6 +167,83 @@ class RecordHandles(unittest.TestCase):
         self.assertTrue(selection['complete'])
         self.assertEqual([item['value'] for item in selection['projections']], json.loads(self.raw)[:3])
 
+    def wrapped(self, envelope=None, rows=30):
+        """A payload whose text is one object around the records, as the Unity MCP server replies."""
+        records = [{'message': 'private-value-%d' % i, 'type': 'error', 'stackTrace': 'z' * 200} for i in range(rows)]
+        document = envelope if envelope is not None else {'success': True, 'data': {'count': rows, 'entries': None}}
+        holder = document['data'] if envelope is None else document
+        holder['entries'] = records
+        text = json.dumps(document)
+        payload = copy.deepcopy(self.payload)
+        payload['tool_response']['content'][0]['text'] = text
+        return payload, text, records
+
+    def test_a_wrapped_array_keeps_its_envelope_and_points_at_its_records(self):
+        payload, raw, records = self.wrapped()
+        ctx = self.context(payload)
+        text = compact.handle(ctx)['hookSpecificOutput']['updatedToolOutput']['content'][0]['text']
+        descriptor = json.loads(text.splitlines()[1])
+        self.assertEqual(descriptor['records_pointer'], '/data/entries')
+        self.assertEqual(descriptor['envelope'], {'success': True, 'data': {
+            'count': 30, 'entries': '[30 records: values withheld]'}})
+        self.assertEqual(descriptor['record_count'], 30)
+        self.assertEqual(sorted(descriptor['fields']), ['message', 'stackTrace', 'type'])
+        self.assertNotIn('private-value-', text)
+        self.assertEqual(Path(descriptor['artifact_path']).read_text(encoding='utf-8'), raw)
+        # The command the note names selects the first records of the wrapped array.
+        command = next(line for line in text.splitlines() if line.startswith('Select records: '))
+        self.assertTrue(recovery.is_recovery_command(command[len('Select records: '):],
+                                                     {'CLAUDE_PLUGIN_ROOT': str(ROOT)}, '/'))
+        request = '{"pointers":["/data/entries/0","/data/entries/1","/data/entries/2"]}'
+        self.assertIn(request, command)
+        self.assertIn('"pointer\\":\\"/data/entries\\"', text)   # the filter form names the array too
+        identity = Path(descriptor['artifact_path']).stem
+        selection = self.select(identity, request)
+        self.assertEqual([item['value'] for item in selection['projections']], records[:3])
+        page = self.select(identity, json.dumps({'filter': {
+            'pointer': '/data/entries', 'where': '/message', 'equals': 'private-value-7', 'start': 1, 'limit': 20}}))
+        self.assertIn('private-value-7', json.dumps(page))
+        self.assertNotIn('private-value-8', json.dumps(page))
+
+    def select(self, identity, request):
+        out, buffer = io.StringIO(), io.BytesIO()
+        with contextlib.redirect_stdout(out), patch.object(sys.stdout, 'buffer', buffer, create=True):
+            self.assertEqual(artifact_script.main(['--scratchpad', self.temporary.name, '--id', identity,
+                                                   '--select-json', request]), 0)
+        return json.loads(out.getvalue() or buffer.getvalue())
+
+    def test_a_bare_array_handle_is_unchanged_by_the_wrapped_form(self):
+        info = record_handles.inspect(self.raw)
+        self.assertEqual(sorted(info), ['fields', 'record_count', 'source_sha256'])
+        self.assertIn('{"pointers":["/0","/1","/2"]}', record_handles.recovery_command('/s/ork-meter/tool-output/a.txt'))
+
+    def test_wrapped_shapes_a_handle_cannot_stand_for_pass_through(self):
+        rows = [{'id': i, 'label': 'z' * 300} for i in range(16)]
+        deep = {'a': {'b': {'c': {'rows': rows}}}}                      # past WRAP_DEPTH keys
+        for document in ({'first': rows, 'second': rows},                # which array is a guess
+                         {'note': 'y' * 2000, 'rows': rows},             # the envelope is not small
+                         {'rows': rows[:15]}, {'rows': [1] * 16},        # too few records; not records
+                         {'big': 12345678901234567890, 'rows': rows},    # a number the envelope can't restate
+                         deep):
+            with self.subTest(keys=list(document)):
+                self.assertIsNone(record_handles.inspect(json.dumps(document)))
+        self.assertEqual(record_handles.inspect(json.dumps({'a/b': {'c~d': rows}}))['records_pointer'], '/a~1b/c~0d')
+        self.assertEqual(record_handles.inspect(json.dumps({'ratio': 0.5, 'rows': rows}))['envelope']['ratio'], 0.5)
+
+    def test_a_result_at_or_under_the_floor_passes_through(self):
+        # The floor is the lever's own (4 KiB), no longer the Bash trim budget (12 KiB).
+        def payload(label):
+            raw = json.dumps([{'id': i, 'label': label} for i in range(16)])
+            result = copy.deepcopy(self.payload)
+            result['tool_response']['content'][0]['text'] = raw
+            return result, len(raw.encode())
+        small, size = payload('z' * 200)
+        self.assertLessEqual(size, record_handles.MIN_BYTES)
+        self.assertIsNone(compact.handle(self.context(small)))
+        middle, size = payload('z' * 400)
+        self.assertTrue(record_handles.MIN_BYTES < size < features.trim_budget({}, 'Bash'))
+        self.assertIsNotNone(compact.handle(self.context(middle)))
+
     def test_errors_unsupported_shapes_and_opt_out_pass_through(self):
         variants = []
         for update in ({'isError': True}, {'structuredContent': {'other': 'data'}},
@@ -257,6 +334,15 @@ class RecordHandles(unittest.TestCase):
         self.assertEqual(policy.snapshot({}, 'fresh')['settings']['ORK_METER_RECORD_HANDLES'], '0')
         self.assertEqual(self.run_hook({}, 'fresh-unset'), '')
         self.assertOnlyTelemetry(self.scratchpad)   # no session store, pin or ledger
+
+    def test_a_signed_policy_turns_the_lever_on_for_one_account(self):
+        # How MCP optimizations are enabled per client: the account's signed lever policy sets the switch.
+        on = features.RuntimeEnvironment({}, policy={'levers': {'trim': True}, 'tunables': {'trim.record_handles': 1}})
+        self.assertEqual(features.value(on, 'trim', 'record_handles'), 1)
+        off = features.RuntimeEnvironment({'ORK_METER_RECORD_HANDLES': 'off'}, policy=on.policy)
+        self.assertEqual(features.value(off, 'trim', 'record_handles'), 0)   # the person's own off still wins
+        plain = features.RuntimeEnvironment({}, policy={'levers': {'trim': True}, 'tunables': {}})
+        self.assertEqual(features.value(plain, 'trim', 'record_handles'), 0)
 
     def test_switch_takes_the_same_spellings_as_other_switches(self):
         # #145: only the literal "1" used to turn it on.

@@ -33,7 +33,7 @@ def handle(ctx):
         return None
     text = blocks[0]['text']
     before = trimmer.nbytes(text)
-    if before <= features.trim_budget(ctx.env, 'Bash'):
+    if before <= record_handles.MIN_BYTES:
         return None
     info = record_handles.inspect(text)
     if info is None:

@@ -25,8 +25,10 @@ turns something off or makes it stricter (``honoured``):
 * ``ORK_METER_MODE``: only a value that reads as ``off`` (``reduce`` and
   ``shadow`` are ignored);
 * an opt-out (``ORK_METER_TRIM`` and the others): only an off spelling;
-* an opt-in (``ORK_METER_DELTA`` and the others) and a ``switch`` tunable
-  (``ORK_METER_RECORD_HANDLES``): anything but an on spelling;
+* an opt-in (``ORK_METER_DELTA`` and the others): anything but an on
+  spelling;
+* a ``switch`` tunable (``ORK_METER_RECORD_HANDLES``), which may default
+  on: only an off spelling;
 * a tunable that takes off spellings as unset (``ORK_METER_LOOP_STOP``):
   only an off spelling (never stop);
 * ``ORK_METER_RETENTION_DAYS``: never in the environment, which sets the
@@ -127,14 +129,16 @@ def effect(name, raw):
 def honoured(name, raw):
     """True when ``raw`` for ``name`` only turns something off or makes it
     stricter. Never for ``ORK_METER_RETENTION_DAYS``: see ``project_retention``."""
-    kind = _names().get(name, (None, None))[0]
+    kind, tunable = _names().get(name, (None, None))
     probe = {name: raw}
     if kind == "mode":
         return features.mode(probe) == "off"
     if kind == "opt_out":
         return features.is_off(probe, name)
     if kind == "opt_in":
-        return not features.is_on(probe, name)
+        # A switch tunable may default on (its own default or the signed
+        # policy's), so only an off spelling is sure to turn it off.
+        return features.is_off(probe, name) if tunable else not features.is_on(probe, name)
     return False
 
 

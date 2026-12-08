@@ -29,6 +29,7 @@ import hook
 import ledger
 import project_env
 import retention
+import savings_publish
 import session
 
 EVENTS = ("SessionStart",)
@@ -139,6 +140,10 @@ def handle(ctx):
     source = payload.get("source")
     if source == "startup":
         features.prune_session_state(env, STATE_DIRS, now)
+        # Savings files the runtime uploads: old ones go, and the first
+        # session of this version publishes the past sessions still on disk.
+        savings_publish.prune(env, now)
+        savings_publish.backfill(env, features.plugin_version(env), time.monotonic() + min(0.75, ctx.remaining() / 2))
     messages = []
     if source in ("startup", "resume"):
         ignored = project_env.notice(getattr(ctx, "ignored_project_settings", ()))

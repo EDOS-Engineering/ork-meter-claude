@@ -118,10 +118,12 @@ class LeverKinds(unittest.TestCase):
         names = old_names()
         for name in names:
             for raw in SPELLINGS:
-                kind = names[name][0]
+                kind, tunable = names[name]
                 probe = {name: raw}
+                # One rule changed on purpose: a switch tunable may default on, so a project's value
+                # for it counts only as an off spelling (junk would read the default).
                 expected = (features.mode(probe) == "off" if kind == "mode"
-                            else features.is_off(probe, name) if kind == "opt_out"
+                            else features.is_off(probe, name) if kind == "opt_out" or kind == "opt_in" and tunable
                             else not features.is_on(probe, name) if kind == "opt_in" else False)
                 with self.subTest(name=name, raw=raw):
                     if raw is not None:
