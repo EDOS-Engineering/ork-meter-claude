@@ -1,5 +1,7 @@
 # Ork Meter for Claude Code
 
+[Which Ork Meter plugin should I use?](https://orkmeter.com/agents) Compare supported clients, benchmark results and Enterprise deployment options.
+
 Reduction counts tokens with the pinned tokenizer (`requirements-hooks.txt`)
 in the Python environment used by `hooks/py.sh` when it's installed, and
 otherwise with a built-in pure-Python encoder that gives the same counts more
