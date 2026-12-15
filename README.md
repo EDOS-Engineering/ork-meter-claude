@@ -1,13 +1,6 @@
 # Ork Meter for Claude Code
 
-Reduction counts tokens with the pinned tokenizer (`requirements-hooks.txt`)
-in the Python environment used by `hooks/py.sh` when it's installed, and
-otherwise with a built-in pure-Python encoder that gives the same counts more
-slowly. The bundled vocabulary is offline. If neither can load, a conservative
-byte-count gate still admits trims whose size alone proves the saving (very
-large outputs only), and the session start says so. Complete previews and
-recovery notes must save at least 512 surrogate tokens before delivery.
-See [token admission](docs/token-optimization.md#offline-token-admission) and
+Token savings are checked offline before anything is changed: only a change that saves tokens is made, and the full original is kept. See [token admission](docs/token-optimization.md#offline-token-admission) and
 [the hooks' Python](docs/token-optimization.md#the-hooks-python).
 
 Bundled skills are explicit commands only. Their names and descriptions stay
@@ -80,6 +73,30 @@ Release").
    automatically when Claude requests its telemetry header or the plugin's
    session-start hook runs.
 
+The session-start wrapper forwards the runtime's `usage capture needs attention`
+warning on startup and resume. With a runtime that supports this check, it names
+unavailable observed totals, paused or refused delivery, and an explicit session
+telemetry endpoint that differs from the live receiver. A stale endpoint asks
+you to restart Claude Code; missing endpoint variables alone do not prove a
+problem. The check stays local and never prints endpoints or credentials. Older runtimes
+that do not support these checks cannot produce the new warnings.
+
+### Browser on another computer
+
+When Claude Code runs where no browser can open (SSH, a devcontainer, a cloud
+machine), `/ork-meter:connect` says so and names the setup page it is waiting
+at on that machine's loopback, with the `ssh -L` port forward that reaches it
+from the computer that has your browser. Without a forward, finish in the
+terminal instead: connect shows the setup page's plans and permission
+statement for you to choose and confirm, then prints the approval link and its
+fingerprint. Open the link in any browser, sign in, compare the fingerprint,
+tick **This browser is not on the computer running Claude Code** and approve.
+The page shows an approval code (`XXXX-XXXX`); run `/ork-meter:claim <code>`
+in Claude Code to finish. The code works once, only for that setup, and within
+the setup's 30 minutes; approving again issues a new one. This needs a runtime
+that answers `setup_pending` (ork-meter #571); with an older one, connect
+without a browser fails as before.
+
 The plugin never selects a plan or consents for you. Known file-based managed
 telemetry settings and conflicting existing exporters stop setup. All managed
 policy still applies, including policies the plugin cannot inspect. Team and
@@ -120,34 +137,24 @@ Claude normally exports metrics every 60 seconds. Session-only exports are
 discarded locally. A missing receipt means no retained evidence, not zero usage.
 Cumulative samples overlap: they are **not additive token totals or charges**.
 
-## Token trim (local)
+## Token savings (local)
 
-With a connected Ork Meter Plus account (trial included), the plugin also trims tokens on this machine. Without Plus, or when not connected, every trim lever below stays off (without Plus the session start says so once); usage capture is unaffected (see [the Plus gate](docs/token-optimization.md#ork-meter-plus-gate-hookslibentitlementpy-ork-meter-261264)). Oversized tool output is trimmed before it enters the model's context (the full output stays on disk), unchanged re-reads are shortened, whole-file reads of very large files are paged, test runners lose their passing-test noise, a resumed session with an expired prompt cache gets a one-line nudge, and repeated identical failures get a warning. The design, what is measured and what is only estimated are in [docs/token-optimization.md](docs/token-optimization.md). The plugin never prints a percentage saved. These hooks need Python 3.10 or later on `PATH` (or a private one, see [the hooks' Python](docs/token-optimization.md#the-hooks-python)); without it they do nothing and the session runs as before, and a one-line notice at session start (`hooks/python-check.sh`) names the Python that was found. With Plus, the same notice says when that Python lacks the pinned tokenizer, so trims are refused and nothing is saved. The entitlement and the levers' default settings arrive from the platform in a signed envelope that the hooks verify on every read, so a hand-written file entitles nothing and your `ORK_METER_*` settings can only turn levers off relative to that policy (see [Signed policy](docs/token-optimization.md#signed-policy-hookslibplus_policypy-hookslibentitlementpy-ork-meter-docsplus-policymd)).
+With plugin optimizations active on a connected Ork Meter account (trial included), Claude Code spends fewer tokens on the same work, and you can see what was saved. Everything is on from install; nothing to configure. Nothing Claude needs is lost: whatever is kept out of its context stays on disk, and Claude or you can recover it in full (below). Without plugin optimizations, or when not connected, nothing changes and the session start says so once; usage capture is unaffected.
 
-| Part | What it does | What it runs |
-|---|---|---|
-| Session-start status (`hooks/trim-session.py`) | One line saying the trim is on, its budgets and the read-guard threshold (the values in force, overrides included); a cache-miss nudge when Claude Code reports an expired prompt cache on a large resumed session; resets the per-session state. | Writes `plugin-features.json` (see below) and the session store (`<scratchpad>/ork-meter/`, or `<tmp>/claude-ork-meter-<uid>/<session>/ork-meter/` on a Claude Code that sends no scratchpad directory). Local only. |
-| Tool-output trim (`hooks/trim-tool-output.py`, PostToolUse on Bash, Grep, Glob, WebFetch) | Replaces a result over its budget (Bash 12 KiB, Grep 8 KiB, Glob 4 KiB, WebFetch 16 KiB) with a head-and-tail version that keeps error lines and says what was elided; drops passing-test lines from test-runner output. | Writes the full original to `<scratchpad>/ork-meter/tool-output/<id>.txt` (0600) and names that path in the result. Appends a line to the local savings ledger. `ORK_METER_TRIM=off` turns it off. |
-| Read trim and repeat-read note (`hooks/dedupe-reads.py`, PostToolUse on Read) | A Read over 24 KiB that Read compaction (below) doesn't take keeps its head with correct line numbers and a note naming the rest; a second identical read this session is shortened to its first 15 lines plus a note. | Keeps `<scratchpad>/ork-meter/reads.json` (path, offset, limit, content hash). Local only. |
-| Large-file read guard (`hooks/read-guard.py`, PreToolUse on Read) | Pages a whole-file Read of a text file over 96 KiB to its first 300 lines. For suitable Python files over 24 KiB, it gives the first 48 exact lines plus a bounded AST symbol map with original line numbers when that saves bytes. | Stats and sniffs the file for a NUL byte. Never touches a Read that sets `offset`, `limit`, `pages` or `allow_large`; exact ranges remain available. |
-| Read compaction (`hooks/dedupe-reads.py`, PostToolUse on Read; `hooks/lib/read_compact.py`) | **Off unless you set `ORK_METER_READ_COMPACT=on`** (off by default until its Write guard is hardened, #316). A whole-file Read over 6,000 tokens (counted offline as Claude Code renders it) first loses whole lines: a licence header, long comment blocks and docstrings, long data literals and minified lines, then bodies of large functions far from the top. Every shown line is exact at its original line number; each elided range is one marker line and empty numbered lines. If that still doesn't fit, the read guard's page applies, with its note. | Only whole lines are removed, never the first 40 or those around a `TODO`/`FIXME`-style marker; JSON is never compacted. The original is saved for recovery. `ORK_METER_READ_COMPACT=on` turns it on, `off` turns it off. |
-| Write guard (`hooks/write-guard.py`, PreToolUse on Write; PostToolUse on Read, Bash, Grep) | Refuses a Write that would delete lines a compacted Read left out and that the writing session hasn't read since, naming them at their current line numbers, to Read with `offset`/`limit` or change with Edit. Follows the file through Edits, other sessions (fork, resume) and other spellings of its path; aligns the Write with the file, so a duplicate shown elsewhere doesn't count as keeping a line; refuses when it can't check; runs in every mode. `ORK_METER_WRITE_GUARD_OVERRIDE=on` is the deliberate override, for every file. | Keeps one record per guarded file in `$XDG_STATE_HOME/ork-meter/read-guard/` (line hashes and file-identity hashes, no paths or text), each for 7 days at most. Local only. |
-| Loop guard (`hooks/loop-guard.py`, PostToolUseFailure) | Warns you when the same tool call has failed 3 times; stops the session only if you set `ORK_METER_LOOP_STOP`. | A counter file keyed by a hash of the input. Local only. |
-| Stale-context guard (`hooks/stale-context.py`, UserPromptSubmit) | **Off unless you set `ORK_METER_STALE_GUARD=on`.** When you send a prompt after the conversation's prompt cache expired and the context is 100,000 tokens or more, holds that one prompt and says how many tokens it would re-send: `/clear`, a focused `/compact`, or submit it again to continue. Holds at most once per idle period. | Reads token counts and timestamps from the end of the transcript, not message content. A small state file per session. Local only. |
-| Context-size nudge (`hooks/context-nudge.py`, UserPromptSubmit) | **On by default only when the session pays per token** (an API key, Bedrock, Vertex or Foundry, or a subscription on usage credits); off on a subscription. `ORK_METER_CONTEXT_HYGIENE=on` or `off` decides instead; a project can only turn it off. The billing mode is read once per session from metadata: the prompt-cache lifetime Claude Code chose in this project's recent transcripts (5 minutes per token, 1 hour on a subscription), else `apiKeyHelper` or a cloud-provider or API-key variable being set (by name; a key's value is never read). When the conversation's context passes 120,000 tokens, suggests `/clear` (unrelated next task) or a focused `/compact`. At most three times a session, only as the context grows; shown to you, never added to Claude's context. | Reads token counts from the end of the transcript, not message content. A small state file per session. Local only. |
-| Delta delivery (`hooks/lib/delta.py`, inside the Bash and Read PostToolUse hooks) | **Off unless you set `ORK_METER_DELTA=on`.** Experimental. A re-run of the same Bash command, or a whole-file re-read of a file that changed, is delivered as a unified diff against the earlier result still in Claude's context (an identical re-run becomes one line), when that is smaller than the ordinary result. | Keeps the earlier full result per agent and command or path under `<scratchpad>/ork-meter/delta-bases/` (0600, hash-checked), deleted on every session start and compaction. The full new output is still saved and named. Local only. |
-| Session summary (`hooks/session-summary.py`, SessionEnd) | Writes the session's ledger totals next to the token usage measured from the session transcript. | Reads the transcript, writes `<scratchpad>/ork-meter/session-summary.json`. Local only. |
-| `/ork-meter:savings [--all]` | Prints what the hooks did: interventions, bytes avoided, **estimated** tokens avoided, and the session's **measured** token usage, each labelled. | `hooks/py.sh --script scripts/savings.py` (`python3 -I`). Reads local files only. |
-| `/ork-meter:cache [--all]` | Where this project's tokens went (measured cache writes, cache reads and output) and which prompt-cache misses re-sent whole conversations, by cause: idle past the cache lifetime, model or effort switch, compaction, tool or MCP changes. Dollar figures are labelled list-price estimates. | `hooks/py.sh --script scripts/cache_report.py` (`python3 -I`). Reads Claude Code's local transcripts for usage counters and timestamps only, never message content. Sends nothing. |
-| `/ork-meter:audit` | Lists what loads into every session here: CLAUDE.md and rules files with line counts and estimated tokens, MCP server names, and the largest items. Recommends a code-intelligence (LSP) plugin for each typed language it finds, and a 1-hour prompt cache only when your transcripts show the 5-minute cache being re-written after 5-60 minute pauses; each recommendation shows the counts it is based on. Says whether the context-size nudge is on by default here, and why. | `hooks/py.sh --script scripts/audit.py` (`python3 -I`). Reads local files only; prints MCP server names, never their configuration. Languages come from file names and config-file presence, never file contents; the cache advice from transcript usage counters and timestamps. |
-| `/ork-meter:explore` | Searches the whole workspace with ranked, deduplicated snippets in grep-like text (each file with its hash; `--json` for the full record) and reads several files or ranges in one Bash call, instead of many sequential Read calls or grep/find runs in Bash. Ignored, vendored, generated, binary and secret-looking files are skipped and counted; a 2-second, file-count and 12 KiB output limit is reported, never silent. Savings not yet measured. | Read-only `scripts/source.py --search` and `--batch` in the project directory. No MCP server, no network; follows no symlinks. |
-| `/ork-meter:source` | Optional exact-source diagnostic. Ordinary large Python Read calls now receive an AST map automatically; Claude can follow its line ranges with Read. | Read-only `scripts/source.py` remains available for explicit batches and hash-checked selections. |
+What you see:
 
-Every hook runs with a 5-second cap in `hooks/hooks.json` (the session-start hook and the Python and tokenizer check included), and the Python hooks have a 1.5-second internal budget (`hooks/lib/hook.py`). Every hook prints nothing and exits 0 on any error, so Claude Code is never blocked. Opt-outs and tuning: `ORK_METER_TRIM=off`, `ORK_METER_DEDUPE=off`, `ORK_METER_READ_GUARD=off`, `ORK_METER_TEST_FILTER=off`, `ORK_METER_NUDGES=off`, `ORK_METER_LOOP_GUARD=off`, `ORK_METER_READ_COMPACT=on` (opt-in), `ORK_METER_TRIM_BUDGET_<TOOL>`, `ORK_METER_READ_GUARD_BYTES`, `ORK_METER_READ_GUARD_TOKENS`; the full list, with defaults and floors, is the lever registry in `hooks/lib/features.py`, tabled in [docs/token-optimization.md](docs/token-optimization.md#defaults-and-why). A project's own `.claude/settings.json` or `.claude/settings.local.json` can only turn these off: an `env` value there that would turn a lever or `ORK_METER_MODE=shadow` on, or change a budget or threshold, is ignored in favour of your user or managed settings (or the default), and the session start names it (`hooks/lib/project_env.py`; a project's `ORK_METER_RETENTION_DAYS` never changes how long other projects' saved output is kept: one at or below yours applies to that project's own sessions only, a higher one is ignored; managed settings from macOS MDM profiles or the Windows registry aren't read). Set levers you want on in `~/.claude/settings.json` or your shell; a shell value the project also sets is treated as the project's.
+- **At session start:** one line with the tokens Ork Meter saved over the last 7 days and in how many sessions, labelled an estimate, and your dashboard's address. Nothing when there is nothing to report. `ORK_METER_SAVINGS_LINE=off` hides it.
+- **Tokens saved.** `/ork-meter:savings` shows this session's estimated tokens saved beside the tokens it actually used, measured from its transcript, each labelled. `--all` covers every session on this computer.
+- **On your Ork Meter dashboard:** tokens saved, cache re-reads avoided and what they were worth. Each estimate is labelled as one. The cache re-read figure is a minimum: Claude re-reads its whole context on every call, and only one re-read per prompt is counted.
+- **Advice when it pays:** a one-line note when a large conversation is about to re-send its whole context at full price, with the cheaper choice (`/clear` or a focused `/compact`). Shown to you, never added to Claude's context. After a long pause, that note may hold your next prompt once; send it again to continue.
 
-**A failing Bash command is not trimmed or captured.** When a command exits nonzero, Claude Code renders its error before any hook runs, and that rendering may already have dropped diagnostics from the middle of the output and stderr. This is Claude Code's own behaviour and happens with the plugin off too. The hook that then runs (`PostToolUseFailure`) can't replace the output, so the plugin doesn't capture failing commands automatically and never reruns one to recover what was lost. In shadow mode (`ORK_METER_MODE=shadow`) the local trace still records the failure payload, which is that same rendered error. For the full output of a command you expect to fail, run it yourself through `/ork-meter:capture` (below), which saves both streams before Claude Code renders them. The skill is user-only (`disable-model-invocation`), so you run it; Claude doesn't invoke it on its own. See [failing Bash commands](docs/token-optimization.md#failing-bash-commands) for what that route does and doesn't cover.
+Every setting can be turned off. `ORK_METER_MODE=off` turns all of it off; each part has its own `off` switch, listed with its default in [docs/token-optimization.md](docs/token-optimization.md#hooks-and-commands). A setting you turn off stays off, across updates. A project's own `.claude/settings.json` can only turn things off, never on. Commands you can run yourself: `/ork-meter:savings`, `/ork-meter:cache` (where this project's tokens went), `/ork-meter:audit` (what loads into every session here), `/ork-meter:explore` and `/ork-meter:source`.
 
-**The token-trim hooks send nothing.** They write only local files: the session's `<scratchpad>/ork-meter/` directory (full copies of trimmed tool output, a read index, a savings ledger of byte counts and estimates with no content and no paths, a session summary), `~/.local/state/ork-meter/plugin-features.json`, which holds the plugin version, the sorted list of levers that are on, and a timestamp, and `~/.local/state/ork-meter/retention-state.json`, which lets saved-output retention resume between sessions (a position and the byte size of each session's saved output, keyed by SHA-256 hashes of the directories, so no project or session name; at most 10,000 entries for each of up to 8 temp roots). The plugin runtime reads that file and sends the plugin version and the lever list with each usage snapshot, as metadata; Ork Meter stores them only if you opt in to measurement, so that your own ledger can compare periods with and without a lever. Nothing else from those files is read. To start faster, the hooks also keep Python's compiled bytecode of their own and the standard library's modules in `$CLAUDE_PLUGIN_DATA/pycache`, owner-only; nothing is cached when that variable is unset or not an absolute path.
+The hooks need Python 3.10 or later on `PATH` (or a private one, see [the hooks' Python](docs/token-optimization.md#the-hooks-python)). Without it they do nothing, the session runs as before, and a one-line notice at session start says which Python was found. They never block Claude Code: on any error they step aside.
+
+**The token-saving hooks send nothing.** They write only local files: the session's `<scratchpad>/ork-meter/` directory (the full copies kept for recovery, a savings ledger of byte counts and estimates with no content and no paths, a session summary), `~/.local/state/ork-meter/plugin-features.json`, which holds the plugin version, the sorted list of settings that are on, and a timestamp, and `~/.local/state/ork-meter/retention-state.json`, which lets saved-output retention resume between sessions (keyed by SHA-256 hashes, so no project or session name). The plugin runtime sends the plugin version and the settings list with each usage snapshot, as metadata; Ork Meter stores them only if you opt in to measurement. For the dashboard, the hooks also write one small file per session to `$CLAUDE_PLUGIN_DATA/savings/` (0600): the SHA-256 of the session id, the UTC day, the plugin version and the estimated tokens saved and cache re-reads avoided, with no content, path, prompt or tool name; the plugin runtime uploads it to the Ork Meter or Ork Meter Enterprise origin this computer is connected to. Releases 0.5.5 to 0.5.10 recorded savings on the computer but never sent them; 0.5.11 fixed it and sent the earlier sessions still on disk.
+
+How each part works, its thresholds and its files: [docs/token-optimization.md](docs/token-optimization.md#hooks-and-commands).
 
 ## Cost status line (opt-in)
 
@@ -177,18 +184,18 @@ without capturing content. Native usage streams can be normalized with
 streaming updates and missing counters are handled explicitly. See
 [capture and usage details](docs/token-optimization.md#shadow-capture-and-native-usage-replay).
 
-Reduced results already include a local full-output path that Claude can follow
+Shortened results include a local full-output path that Claude can follow
 with ordinary Read calls. That path is in the plugin's session store, outside
 the project, so where file tools are confined to the working directory
 (`--restricted`, sandboxes, permission rules) Read and Grep refuse it; the note
 then adds one line saying Bash `sed -n 'A,Bp'`, `head`, `tail` or `cat` reads
-it, which still works there and arrives untrimmed. `/ork-meter:recover <artifact-id>` remains an optional
+it, which still works there and arrives in full. `/ork-meter:recover <artifact-id>` remains an optional
 diagnostic for exact searches and expansions without rerunning the command.
 Use the SHA-256 filename from its full-output path.
 Full recovery preserves the original tool response, including separate output
-streams and status fields. Read reductions also retain an original snapshot,
-so later edits do not erase the evidence. Recovery files and explicit Read
-ranges bypass reduction. Recovery counts and returned bytes remain local and
+streams and status fields. Shortened Reads also keep an original copy,
+so later edits do not erase it. Recovery files and explicit Read
+ranges are always delivered in full. Recovery counts and returned bytes remain local and
 appear in `/ork-meter:savings` as additional work.
 
 `/ork-meter:source <file>` provides Python outlines and exact symbol bodies,
@@ -303,7 +310,7 @@ until you reconnect. Collector credentials last at most 30 days and are
 renewed in the background once fewer than seven days remain (the platform
 extends one at most once a day, never in its first day).
 
-Saved tool output stays on your machine. When a lever shortens a result, the
+Saved tool output stays on your machine. When a result arrives shortened, the
 full original is kept under the session scratchpad's `ork-meter/tool-output/`
 (0600) so Claude can reopen it. It is deleted after 7 days
 (`ORK_METER_RETENTION_DAYS`; `0` deletes a session's own copies when it ends),

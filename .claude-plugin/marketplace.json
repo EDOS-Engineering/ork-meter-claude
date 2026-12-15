@@ -16,7 +16,7 @@
         "ref": "v0.5.11",
         "sha": "f2e346b0b6104e4aa84a3c6b823e1fee5fb8344c"
       },
-      "description": "Connect once, then track token-counter metadata automatically in normal Claude Code sessions, and, with Ork Meter Plus, trim tool output, repeated reads and test noise locally.",
+      "description": "Connect once, then track token-counter metadata automatically in normal Claude Code sessions, and, with Ork Meter Plus, spend fewer tokens and see what you saved.",
       "category": "monitoring"
     }
   ]
