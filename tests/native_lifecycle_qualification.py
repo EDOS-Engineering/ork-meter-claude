@@ -65,8 +65,8 @@ def assert_dedupe_delivery(test, body, identifier, tag):
 
 def assert_delta_delivery(test, body, identifier, tag, marker):
     """A changed re-read is the unified diff, headers and removed line kept,
-    with the "Ork Meter delta:" notice."""
-    visible = assert_delivered_with_notice(test, body, identifier, "Ork Meter delta: ")
+    with the delta notice."""
+    visible = assert_delivered_with_notice(test, body, identifier, "Ork Meter: ")
     test.assertIn("+%s_line_0060 %s " % (tag, marker), visible, tag)
     test.assertIn("@@ -", visible, tag)
     test.assertNotIn(tag + "_line_0000", visible, tag + " must not be delivered whole")
@@ -76,7 +76,7 @@ def assert_delta_delivery(test, body, identifier, tag, marker):
 def assert_trim_delivery(test, body, identifier, tag, last):
     """A trimmed Read is its head, then the marker for the rest at its own
     line number, with the "shortened" notice."""
-    visible = assert_delivered_with_notice(test, body, identifier, "Ork Meter shortened this Read of ")
+    visible = assert_delivered_with_notice(test, body, identifier, "Ork Meter: this Read of ")
     test.assertIn(tag + "_line_0000", visible, tag)
     test.assertNotIn("%s_line_%04d" % (tag, last), visible, tag + " must be trimmed")
     test.assertRegex(visible, r"\n(\d+)\t\u2026 lines \1\u2013\d+ not shown; Read with offset=\1$")

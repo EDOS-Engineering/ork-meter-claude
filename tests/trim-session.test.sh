@@ -8,19 +8,18 @@ features="$XDG_STATE_HOME/ork-meter/plugin-features.json"
 version=$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')
 ledger="$SCRATCH/ork-meter/savings.jsonl"
 
-# The hook still builds its systemMessage (status line, nudge), but hook.run strips every
-# systemMessage at the emission boundary (hooks/lib/native_text.py clean_reply keeps only
-# hookSpecificOutput/continue/suppressOutput/decision), so a SessionStart is silent on stdout.
-# What the status line used to show is read back from the session pin the hook wrote, as the
-# hook itself computes it (features.status_line over the pinned policy); what the nudge used
-# to say is the cache_nudge ledger row. [VAR=value ...] are the hook process's own settings.
-pinned_status() { # [VAR=value ...]: the status line for the pinned session policy
+# The person's lines name results only: with savings on and nothing saved yet a SessionStart
+# is silent (the savings line, hooks/lib/savings_line.py, needs an estimate above 0). What
+# the session pin carries (budgets, thresholds, policy) is read back from the pin the hook
+# wrote and described by tests/pin_summary.py; a nudge also leaves its cache_nudge ledger
+# row. [VAR=value ...] are the hook process's own settings.
+pinned_status() { # [VAR=value ...]: the levers of the pinned session policy (tests/pin_summary.py)
   env "$@" python3 -I -c 'import os, sys
-sys.path.insert(0, "hooks/lib")
-import features, policy, session
+sys.path.insert(0, "hooks/lib"); sys.path.insert(0, "tests")
+import features, pin_summary, policy, session
 store = session.Store.for_scratchpad(os.environ["SCRATCH"])
 gated = features.gate(dict(os.environ))
-print(features.status_line(features.carried(policy.for_store(store, gated), gated)))'
+print(pin_summary.summary(features.carried(policy.for_store(store, gated), gated)))'
 }
 status_is() { # <name> <python expression over `s`> [VAR=value ...]
   local name=$1 expr=$2 s
@@ -38,12 +37,12 @@ try: rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 except OSError: rows = []
 print(sum(1 for r in rows if r["kind"] == "cache_nudge"))' "$ledger"
 }
-last_nudge() { # <name> <python expression over `r` (the last cache_nudge row)>
-  assert "$1" 'out == "" and (lambda r: '"$2"')([json.loads(l) for l in open("'"$ledger"'") if l.strip() and json.loads(l)["kind"] == "cache_nudge"][-1])'
+last_nudge() { # <name> <python expression over `r` (the last cache_nudge row)> <tokens shown>
+  assert "$1" 'list(o) == ["systemMessage"] and o["systemMessage"].startswith("Ork Meter: this conversation'"'"'s prompt cache has likely expired, so your next prompt re-sends about '"$3"' tokens") and (lambda r: '"$2"')([json.loads(l) for l in open("'"$ledger"'") if l.strip() and json.loads(l)["kind"] == "cache_nudge"][-1])'
 }
 
 run_hook trim-session.py sessionstart.startup.json
-silent "startup: silent (the status line is stripped at the emission boundary)"
+silent "startup: silent (savings on: nothing but the savings line, off in these tests, would speak)"
 status_is "startup: the pin carries the default budgets and no unavailable command" 's.startswith("Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K") and "/ork-meter:" not in s'
 run_hook trim-session.py sessionstart.startup.json ORK_METER_TRIM=off ORK_METER_TRIM_BUDGET_BASH=32K
 silent "startup with trim off: silent"
@@ -96,17 +95,17 @@ import json, sys, re
 o = json.load(open(sys.argv[1]))
 assert list(sorted(o)) == ["features", "plugin_version", "updated_at"], o
 assert o["plugin_version"] == sys.argv[2]
-assert o["features"] == sorted(o["features"]) == sorted(["audit", "cache_nudge", "dedupe", "loop_guard", "read_guard", "test_filter", "trim"] ), o
+assert o["features"] == sorted(o["features"]) == sorted(["audit", "cache_nudge", "context_hygiene", "dedupe", "delta", "loop_guard", "read_guard", "stale_guard", "test_filter", "trim"]), o
 assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", o["updated_at"])
 EOF
 then echo "  ok   feature file: exact shape, sorted features, RFC3339 UTC"; else echo "  FAIL feature file shape"; fails=$((fails + 1)); fi
 fmode=$(file_mode "$features"); dmode=$(file_mode "$(dirname "$features")")
 [ "$fmode" = "600" ] && [ "$dmode" = "700" ] && echo "  ok   feature file 600, directory 700" || { echo "  FAIL feature file modes $fmode/$dmode"; fails=$((fails + 1)); }
 run_hook trim-session.py sessionstart.compact.json ORK_METER_TRIM=off ORK_METER_NUDGES=off ORK_METER_LOOP_GUARD=off
-if python3 -c 'import json,sys; o=json.load(open(sys.argv[1])); assert o["features"] == sorted(["audit"] ), o' "$features"; then
-  echo "  ok   env opt-outs removed (trim family, nudges, loop guard)"; else echo "  FAIL opt-outs"; fails=$((fails + 1)); fi
+if python3 -c 'import json,sys; o=json.load(open(sys.argv[1])); assert o["features"] == sorted(["audit", "context_hygiene", "stale_guard"]), o' "$features"; then
+  echo "  ok   env opt-outs removed (trim family with delta, cache nudge, loop guard)"; else echo "  FAIL opt-outs"; fails=$((fails + 1)); fi
 run_hook trim-session.py sessionstart.compact.json ORK_METER_DEDUPE=off ORK_METER_READ_GUARD=off ORK_METER_TEST_FILTER=off
-if python3 -c 'import json,sys; o=json.load(open(sys.argv[1])); assert o["features"] == sorted(["audit", "cache_nudge", "loop_guard", "trim"] ), o' "$features"; then
+if python3 -c 'import json,sys; o=json.load(open(sys.argv[1])); assert o["features"] == sorted(["audit", "cache_nudge", "context_hygiene", "delta", "loop_guard", "stale_guard", "trim"]), o' "$features"; then
   echo "  ok   granular opt-outs keep trim"; else echo "  FAIL granular opt-outs"; fails=$((fails + 1)); fi
 printf 'not json {' > "$features"
 run_hook trim-session.py sessionstart.clear.json
@@ -119,11 +118,12 @@ mkdir -p "$SCRATCH/ork-meter"; echo '{}' > "$SCRATCH/ork-meter/reads.json"; echo
 run_hook trim-session.py sessionstart.resume.json
 [ ! -e "$SCRATCH/ork-meter/reads.json" ] && [ ! -e "$SCRATCH/ork-meter/failures.json" ] && echo "  ok   resume: reads index and loop counters reset" || { echo "  FAIL reset"; fails=$((fails + 1)); }
 
-# Cache nudge (#59): only when prompt_cache_likely_expired and context_tokens >= threshold. The nudge
-# text is stripped with the systemMessage (native_text.clean_reply); the cache_nudge ledger row is
-# what remains of a nudge, so "no nudge" is "no new cache_nudge row".
+# Cache nudge (#59): only when prompt_cache_likely_expired and context_tokens >= threshold. The
+# person sees it (a systemMessage); it also leaves a cache_nudge ledger row, so "no nudge" is
+# silence and no new cache_nudge row.
 run_hook trim-session.py sessionstart.resume-expired.json
-last_nudge "expired + large: silent; a cache_nudge row with the context size and cost" 'r["context_tokens"] == 182340 and r["est_cache_write_usd"] == 1.1396'
+last_nudge "expired + large: the nudge with the context size and cost; a cache_nudge row" 'r["context_tokens"] == 182340 and r["est_cache_write_usd"] == 1.1396' 182,340
+assert "expired + large: Claude Code's cost estimate, and the cheapest step" '"Claude Code estimates the cache rewrite at $1.14." in o["systemMessage"] and "/clear and restate the task" in o["systemMessage"]'
 n=$(nudges)
 run_hook trim-session.py sessionstart.resume-fresh.json
 silent "not expired: silent"
@@ -133,7 +133,7 @@ silent "expired but 12,000 tokens: silent"
 [ "$(nudges)" = "$n" ] && echo "  ok   expired but 12,000 tokens: no nudge row" || { echo "  FAIL expired but small: a nudge row was added"; fails=$((fails + 1)); }
 reset_fixture_policy
 run_hook trim-session.py sessionstart.resume-expired-small.json ORK_METER_CACHE_NUDGE_TOKENS=10000
-last_nudge "threshold lowered to 10,000: a cache_nudge row for 12,000 tokens" 'r["context_tokens"] == 12000 and round(r["est_cache_write_usd"], 2) == 0.07'
+last_nudge "threshold lowered to 10,000: the nudge and a cache_nudge row for 12,000 tokens" 'r["context_tokens"] == 12000 and round(r["est_cache_write_usd"], 2) == 0.07' 12,000
 n=$(nudges)
 run_hook trim-session.py sessionstart.resume-expired.json ORK_METER_NUDGES=off
 silent "ORK_METER_NUDGES=off: silent"

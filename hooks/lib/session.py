@@ -10,9 +10,15 @@ Two layouts exist:
 
 * ``${scratchpad_dir}/ork-meter`` when Claude Code sends ``scratchpad_dir``
   (2.1.257 and later). Claude Code keeps the scratchpad at
-  ``<tmp>/claude-<uid>/<project>/<session_id>/scratchpad``;
+  ``<tmp>/claude-<uid>/<project>/<session_id>/scratchpad`` or, since about
+  2.1.337, at ``<tmp>/claude-<uid>/s/<n>/scratchpad``, one per Claude Code
+  process, whose path does not name the session (``Store.belongs_to`` reads
+  the store's ``session.json`` instead);
 * ``<tmp>/claude-ork-meter-<uid>/<session_id>/ork-meter`` otherwise (the
   tempdir fallback), where ``<tmp>`` is ``tempfile.gettempdir()``.
+
+One session can have several stores: a resumed session runs in a new
+process with a new scratchpad. ``Store.of_session`` finds them all.
 
 Files are owner-only: directories 0700, files 0600, written atomically.
 Nothing here reads tool content; it only stores what a hook hands it.
@@ -478,6 +484,18 @@ def fallback_roots(env, bases=None):
     return [os.path.join(base, FALLBACK_PREFIX + str(_uid())) for base in bases]
 
 
+def _recency(store):
+    """When ``store`` last changed: its directory (every atomic write
+    replaces a file in it) or its ledger, whichever is later; 0 when gone."""
+    latest = 0
+    for path in (store.path, os.path.join(store.path, LEDGER_NAME)):
+        try:
+            latest = max(latest, os.stat(fs_path(path)).st_mtime)
+        except OSError:
+            pass
+    return latest
+
+
 def _file(name):
     """A ``Store`` property: the path of one named file in the store."""
     return property(lambda self: os.path.join(self.path, name))
@@ -577,7 +595,45 @@ class Store:
                     if os.path.isdir(fs_path(store.path)):
                         return store
                     candidate = candidate or store
+        # A scratchpad whose path does not name the session (Claude Code
+        # 2.1.337 keeps it at <tmp>/claude-<uid>/s/<n>/scratchpad): its store
+        # is known by the session id its session.json records. Without this,
+        # a payload that lacks scratchpad_dir started a second store for the
+        # session in the tempdir fallback, and every later line went there.
+        stores = cls._scratchpad_stores_of(session_id, env)
+        if stores:
+            return max(stores, key=_recency)
         return candidate
+
+    @classmethod
+    def _scratchpad_stores_of(cls, session_id, env, bases=None):
+        """The scratchpad stores (either layout) that belong to ``session_id``:
+        those whose ``session.json`` records it or, without one, whose
+        scratchpad sits in a directory named for it."""
+        found = []
+        for root in scratchpad_roots(env, bases):
+            for path in glob_paths(os.path.join(root, "*", "*", "scratchpad", ORK_DIR)):
+                if cls(path).belongs_to(session_id):
+                    found.append(path)
+        return [cls(path) for path in sorted(set(found))]
+
+    @classmethod
+    def of_session(cls, session_id, env, bases=None):
+        """Every store on disk that belongs to ``session_id``: its tempdir
+        fallback and its scratchpad stores. A session can have several: a
+        resumed session gets a new scratchpad from the new Claude Code
+        process, and a payload without ``scratchpad_dir`` once started a
+        fallback beside the scratchpad store. Its savings are the sum of
+        them (hooks/lib/savings_publish.py)."""
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
+            return []
+        sid = safe_name(session_id)
+        found = []
+        for root in fallback_roots(env, bases):
+            path = os.path.join(root, sid, ORK_DIR)
+            if os.path.isdir(fs_path(path)) and cls(path).belongs_to(session_id):
+                found.append(cls(path))
+        return found + cls._scratchpad_stores_of(session_id, env, bases)
 
     @classmethod
     def all(cls, env, roots=None, bases=None, every=False):
@@ -705,6 +761,24 @@ class Store:
         """What ``remember`` wrote, or an empty dict."""
         info = read_json(self.session_path, {})
         return info if isinstance(info, dict) else {}
+
+    def belongs_to(self, session_id):
+        """Whether this store is ``session_id``'s: its ``session.json`` says
+        so or, when it has none, its directory is named for the session (a
+        fallback store, or a scratchpad under ``<project>/<session_id>/``).
+        Reads at most 64 KiB and follows no link."""
+        try:
+            raw = read_bounded(fs_path(self.session_path), 64 * 1024, follow=False)
+            info = json.loads(raw.decode("utf-8"))
+            if isinstance(info, dict) and isinstance(info.get("session_id"), str) and info["session_id"]:
+                return info["session_id"] == session_id
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, UnicodeError):
+            return False
+        parts = os.path.normpath(self.path).split(os.sep)
+        name = safe_name(session_id)
+        return name is not None and (parts[-2:-1] == [name] or parts[-3:-1] == [name, "scratchpad"])
 
     def reads(self):
         """The repeat-read index: key -> entry dict. Empty when absent.

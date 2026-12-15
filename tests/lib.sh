@@ -46,6 +46,13 @@ remove_entitlement() { # the runtime's disconnect: no envelope, connection or le
   rm -f "$CLAUDE_PLUGIN_DATA/plus-policy.json" "$CLAUDE_PLUGIN_DATA/connection.json" "$CLAUDE_PLUGIN_DATA/entitlement.json"
 }
 write_entitlement true active
+# The savings line (hooks/lib/savings_line.py) sums every session published in
+# the data directory, and a startup publishes the sessions it finds under the
+# system temp directories (session.SYSTEM_TEMP_BASES), which on a developer's
+# computer hold real Claude Code sessions: off here, so what a hook prints does
+# not depend on the computer. tests/savings_line_regressions.py covers the line
+# with those directories replaced.
+export ORK_METER_SAVINGS_LINE=off
 FILE=${FILE:-}
 TRANSCRIPT="$PWD/tests/fixtures/transcript.sample.jsonl"
 

@@ -134,13 +134,16 @@ class DeltaTests(StoreCase):
 
     # --- lever --------------------------------------------------------------
 
-    def test_lever_is_opt_in_and_switched_off_by_trim(self):
-        self.assertNotIn("delta", features.enabled_features({}))
+    def test_lever_is_on_by_default_and_switched_off_by_trim(self):
+        # On by default since 2026-12-11; ORK_METER_DELTA=off or ORK_METER_TRIM=off turns it off.
+        self.assertIn("delta", features.enabled_features({}))
         self.assertIn("delta", features.enabled_features({"ORK_METER_DELTA": "on"}))
+        self.assertNotIn("delta", features.enabled_features({"ORK_METER_DELTA": "off"}))
         self.assertNotIn("delta", features.enabled_features({"ORK_METER_DELTA": "on", "ORK_METER_TRIM": "off"}))
-        self.assertEqual(features.policy_settings({})["ORK_METER_DELTA"], "off")
+        self.assertEqual(features.policy_settings({})["ORK_METER_DELTA"], "on")
+        self.assertEqual(features.policy_settings({"ORK_METER_DELTA": "off"})["ORK_METER_DELTA"], "off")
 
-    def test_default_off_leaves_reruns_on_the_ordinary_path(self):
+    def test_default_env_leaves_pytest_reruns_on_the_ordinary_path(self):
         first, second = pytest_output(["test_beta"], 0.81), pytest_output([], 0.79)
         self.run_bash(first, env={})
         self.run_bash(second, env={})
@@ -303,7 +306,7 @@ class DeltaTests(StoreCase):
         self.assertEqual(delta.stale_keys("dedupe-reads", paged), [delta.key("Read", "a1", "/p/x.py")])
 
     def test_lever_off_drops_the_base(self):
-        for env in ({"ORK_METER_DELTA": "on", "ORK_METER_TRIM": "off"}, {"ORK_METER_TEST_FILTER": "off"},
+        for env in ({"ORK_METER_DELTA": "on", "ORK_METER_TRIM": "off"}, {"ORK_METER_DELTA": "off", "ORK_METER_TEST_FILTER": "off"},
                     {"ORK_METER_DELTA": "on", "ORK_METER_TEST_FILTER": "off", features.MODE_ENV: "shadow"}):
             with self.subTest(env=env):
                 self.store.forget_delta_bases()
@@ -526,10 +529,10 @@ class DeltaTests(StoreCase):
         self.run_read(path, source(1))
         self.assert_dedupe(self.run_read(path, source(1)))
 
-    def test_read_delta_off_by_default_and_skips_partial_or_ranged_reads(self):
+    def test_read_delta_switched_off_and_skips_partial_or_ranged_reads(self):
         path = "/tmp/project/handlers.py"
-        self.run_read(path, source(1), env={})
-        reply = self.run_read(path, source(2), env={})
+        self.run_read(path, source(1), env={"ORK_METER_DELTA": "off"})
+        reply = self.run_read(path, source(2), env={"ORK_METER_DELTA": "off"})
         self.assertIsNone(reply)
         big = "\n".join("line %05d " % i + "x" * 80 for i in range(400))
         self.run_read("/tmp/project/big.txt", big)            # over the Read budget: trimmed, partial

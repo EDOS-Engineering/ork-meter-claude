@@ -24,10 +24,10 @@ assert "repeat Read: first 15 lines and a marker for the rest, numLines updated"
 last_kind "repeat Read: the unchanged notice reaches the model; the dedupe shows in the ledger" dedupe
 assert "repeat Read: shape kept (filePath, startLine, totalLines)" 'sorted(o["hookSpecificOutput"]["updatedToolOutput"]["file"]) == ["content", "filePath", "numLines", "startLine", "totalLines"]'
 
-# Changed content: shown in full.
-run_hook dedupe-reads.py posttooluse.read.small-changed.json
-silent "changed file: shown in full (no output)"
-run_hook dedupe-reads.py posttooluse.read.small-changed.json
+# Changed content, with the delta lever off: shown in full.
+run_hook dedupe-reads.py posttooluse.read.small-changed.json ORK_METER_DELTA=off
+silent "changed file, ORK_METER_DELTA=off: shown in full (no output)"
+run_hook dedupe-reads.py posttooluse.read.small-changed.json ORK_METER_DELTA=off
 assert "changed file read again: deduped against the new hash" 'o["hookSpecificOutput"]["updatedToolOutput"]["file"]["numLines"] == 16'
 
 # ORK_METER_DEDUPE=off leaves a repeat alone.
@@ -37,6 +37,12 @@ silent "ORK_METER_DEDUPE=off: repeat untouched"
 # Claude Code's own unchanged-read result is not ours to touch or count.
 run_hook dedupe-reads.py posttooluse.read.native-unchanged.json
 silent "native file_unchanged result: untouched"
+
+# The delta lever is on by default (2026-12-11): the first Read above, whole, was
+# kept as the base, so a changed re-read is delivered as a delta against it
+# (tests/delta_regressions.py covers the lever).
+run_hook dedupe-reads.py posttooluse.read.small.json
+assert "delta on by default: a changed re-read is a delta" 'o["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"].startswith("--- ") and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["kind"] == "delta"'
 
 # Index reset on compaction: the next identical read is shown in full again.
 run_hook trim-session.py sessionstart.compact.json
@@ -49,25 +55,25 @@ run_hook trim-session.py postcompact.json
 silent "PostCompact: ignored silently"
 [ -f "$SCRATCH/ork-meter/reads.json" ] && echo "  ok   reads.json kept on PostCompact (no second reset)" || { echo "  FAIL PostCompact reset reads.json again"; fails=$((fails + 1)); }
 
-# Read compaction is off by default (#316): a 44 KiB Read keeps its head (whole lines, under 24 KiB) and
-# explains the rest in additionalContext, with error-looking lines from the unshown range and their real
-# line numbers.
-run_hook dedupe-reads.py posttooluse.read.large.json
+# Read compaction switched off (ORK_METER_READ_COMPACT=off, which like every off spelling applies at once):
+# a 44 KiB Read keeps its head (whole lines, under 24 KiB) and explains the rest in additionalContext, with
+# error-looking lines from the unshown range and their real line numbers.
+reset_fixture_policy
+run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_COMPACT=off
 assert "large Read: head under budget" 'len(o["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"].rsplit("\n", 1)[0].encode()) <= 24 * 1024'
 assert "large Read: numLines matches kept lines; truncatedByTokenCap (not a received key) is dropped at emission" 'o["hookSpecificOutput"]["updatedToolOutput"]["file"]["numLines"] == o["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"].count("\n") + 1 and "truncatedByTokenCap" not in o["hookSpecificOutput"]["updatedToolOutput"]["file"]'
 assert "large Read: head ends on a whole line, then the marker" '(lambda c: c[-2].endswith("to fill bytes") and __import__("re").match("^\u2026 lines (\\d+)\u2013(\\d+) not shown; Read with offset=\\1$", c[-1]))(o["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"].split("\n"))'
 last_kind "large Read: the notice naming the unshown range reaches the model; a trim row is recorded" trim
-run_hook dedupe-reads.py posttooluse.read.large.json
+run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_COMPACT=off
 last_kind "large Read again: partial earlier result, so trimmed again rather than deduped" trim
+run_hook dedupe-reads.py posttooluse.read.large.json
+last_kind "compaction off when the session started: unsetting it waits for the next session, so the Read budget trims" trim
 
-# Compaction opted in (ORK_METER_READ_COMPACT=on, which like every switch turned on takes effect from the
-# next session): the same Read, about 11,600 tokens rendered, loses its long comment run instead. Lines
-# 1-40 and 601-621 are shown exact at their own numbers, with the marker and the empty slots between them
-# (numLines 621); the notice reaches the model; no trim.
-run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_COMPACT=on
-last_kind "compaction on mid-session: waits for the next session, so the Read budget trims" trim
+# Compaction on by default (2026-12-11): the same Read, about 11,600 tokens rendered, loses its long
+# comment run instead. Lines 1-40 and 601-621 are shown exact at their own numbers, with the marker and
+# the empty slots between them (numLines 621); the notice reaches the model; no trim.
 reset_fixture_policy
-run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_COMPACT=on
+run_hook dedupe-reads.py posttooluse.read.large.json
 assert "large Read compacted: original lines kept at their numbers, a marker and empty slots between" '
 (lambda f, src: f["content"].split("\n")[:40] == src[:40] and f["content"].split("\n")[600:] == src[600:]
  and f["content"].split("\n")[40] == "\u2026 lines 41\u2013600 not shown; Read with offset=41"
@@ -82,7 +88,7 @@ assert "large Read compacted: the original is saved for recovery" '(
 run_hook dedupe-reads.py posttooluse.read.large.json
 last_kind "large Read compacted again: partial earlier result, so compacted again (same text) rather than deduped" read_compact
 reset_fixture_policy   # a raised threshold, like any tunable, applies from the next session
-run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_COMPACT=on ORK_METER_READ_GUARD_TOKENS=20000
+run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_GUARD_TOKENS=20000
 last_kind "under the token threshold: left to the Read budget, which trims as before" trim
 run_hook dedupe-reads.py posttooluse.read.large.json ORK_METER_READ_GUARD=off
 last_kind "ORK_METER_READ_GUARD=off: no compaction, the Read budget trims" trim

@@ -167,11 +167,11 @@ class OutputRecovery(unittest.TestCase):
                 path, rest = note.split(" (", 1)
                 self.assertTrue(Path(path).is_file())
                 self.assertEqual(rest.split("\n"), [rest.split("\n")[0], self.HINT])
-        # The delta note's own suffix stays on the Full output line.
+        # A note's suffix stays on the Full output line.
         ctx = context(self.scratch, "Bash", {}, {"command": "x"}, cwd=work)
         path = str(Path(self.store.tool_output_dir()) / ("a" * 64 + ".txt"))
-        note = self.trim.note(ctx, path, "abc", "; set ORK_METER_DELTA=off to always get full output.")
-        self.assertEqual(note.split("\n"), ["Full output: %s (3 bytes); set ORK_METER_DELTA=off to always get full output."
+        note = self.trim.note(ctx, path, "abc", "; a suffix.")
+        self.assertEqual(note.split("\n"), ["Full output: %s (3 bytes); a suffix."
                                             % path, self.HINT])
         # No cwd in the payload: outside, the safe side.
         bare = hook_context(payload(self.scratch, "Bash", {"command": "x"}, {}))

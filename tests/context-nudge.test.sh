@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for hooks/context-nudge.py and its acceptance in hooks/trim-session.py
-# (issue #60): opt-in, Plus-gated, size-triggered, rate-limited, dismissable,
+# (issue #60): on by default (2026-12-11), Plus-gated, size-triggered, rate-limited, dismissable,
 # person-only, and logged for measurement. All transcripts are synthetic.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -19,9 +19,16 @@ with open(path, "w") as f:
                   "cache_creation_input_tokens": 0, "output_tokens": 500}}}) + "\n")
 EOF
 }
+nudge_count() { # context_nudge rows for $SID so far
+  python3 -I -c 'import json, sys
+try: rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+except FileNotFoundError: rows = []
+print(sum(1 for r in rows if r.get("kind") == "context_nudge" and r.get("session_id") == sys.argv[2]))' "$SCRATCH/ork-meter/savings.jsonl" "$SID"
+}
 prompt() { # <transcript> [VAR=value ...]
   local path=$1
   shift
+  before=$(nudge_count)
   run_raw context-nudge.py '{"hook_event_name":"UserPromptSubmit","session_id":"'"$SID"'","prompt":"PRIVATE_PROMPT_CANARY","transcript_path":"'"$path"'","scratchpad_dir":"'"$SCRATCH"'"}' "$@"
 }
 start() { # <source> [VAR=value ...]
@@ -30,18 +37,28 @@ start() { # <source> [VAR=value ...]
   run_raw trim-session.py '{"hook_event_name":"SessionStart","source":"'"$source"'","session_id":"'"$SID"'","scratchpad_dir":"'"$SCRATCH"'"}' "$@"
 }
 ON=ORK_METER_CONTEXT_HYGIENE=on
+# "silent" here also checks the prompt added no context_nudge row for the session.
+silent() { # <name>
+  if [ "$status" -eq 0 ] && [ -z "$out" ] && [ "$(nudge_count)" -eq "$before" ]; then
+    echo "  ok   $1"
+  else
+    echo "  FAIL $1: exit $status, out [$out], nudges $before -> $(nudge_count)"; fails=$((fails + 1))
+  fi
+}
 T="$tmp/transcript.jsonl"
-# The nudge is a systemMessage; hook.run's emission boundary (hooks/lib/native_text.py
-# clean_reply) keeps no systemMessage, so a nudge leaves stdout empty and shows only
-# as its context_nudge ledger row, which names the size.
+# The nudge is a systemMessage for the person, never added to Claude's context; it names
+# the size, and its context_nudge ledger row records it.
 nudged() { # <name> <context tokens>
-  assert "$1" 'out == "" and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["kind"] == "context_nudge" and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["context_tokens"] == '"$2"' and "PRIVATE" not in out'
+  assert "$1" 'list(o) == ["systemMessage"] and o["systemMessage"] == "Ork Meter: this conversation now re-sends about {:,} tokens on every turn. If your next task is unrelated, /clear and restate it; to keep going, /compact with a focus, for example \"/compact keep the current task'"'"'s files and decisions\".".format('"$2"') and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["kind"] == "context_nudge" and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["context_tokens"] == '"$2"' and "PRIVATE" not in out'
 }
 
+# On by default (2026-12-11): unset, the nudge is on.
+SID="ctx-session-default"
 transcript "$T" 130000
 prompt "$T"
-silent "off by default: no nudge without ORK_METER_CONTEXT_HYGIENE"
+nudged "on by default: nudges without ORK_METER_CONTEXT_HYGIENE" 130000
 
+SID="ctx-session-1"
 reset_fixture_policy
 transcript "$T" 100000
 prompt "$T" "$ON"
@@ -49,7 +66,7 @@ silent "on, below the 120000-token threshold: no nudge"
 
 transcript "$T" 130000
 prompt "$T" "$ON"
-nudged "on, at 130000 tokens: nudge recorded with the size; nothing reaches stdout" 130000
+nudged "on, at 130000 tokens: the person sees the size; the nudge is recorded" 130000
 
 prompt "$T" "$ON"
 silent "rate limit: the same size again gives no second nudge"
@@ -69,7 +86,7 @@ silent "cap: at most three nudges per session"
 python3 - "$SCRATCH/ork-meter/savings.jsonl" "$XDG_STATE_HOME/ork-meter/context-nudges/$SID.json" <<'EOF' && echo "  ok   ledger: three context_nudge rows with sizes; state holds no content" || { echo "  FAIL nudge ledger/state"; fails=$((fails + 1)); }
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-nudges = [r for r in rows if r["kind"] == "context_nudge"]
+nudges = [r for r in rows if r["kind"] == "context_nudge" and r["session_id"] == "ctx-session-1"]
 assert [r["context_tokens"] for r in nudges] == [130000, 190000, 250000], nudges
 assert all(r["bytes_before"] == r["bytes_after"] == r["est_tokens_avoided"] == 0 for r in nudges)
 state = open(sys.argv[2]).read()
@@ -94,6 +111,12 @@ assert "context_hygiene" in json.load(open(sys.argv[1]))["features"]
 EOF
 reset_fixture_policy
 start startup
+python3 - "$XDG_STATE_HOME/ork-meter/plugin-features.json" <<'EOF' && echo "  ok   active-lever file lists context_hygiene by default" || { echo "  FAIL features file (default)"; fails=$((fails + 1)); }
+import json, sys
+assert "context_hygiene" in json.load(open(sys.argv[1]))["features"]
+EOF
+reset_fixture_policy
+start startup ORK_METER_CONTEXT_HYGIENE=off
 python3 - "$XDG_STATE_HOME/ork-meter/plugin-features.json" <<'EOF' && echo "  ok   active-lever file omits context_hygiene when it is off" || { echo "  FAIL features file (off)"; fails=$((fails + 1)); }
 import json, sys
 assert "context_hygiene" not in json.load(open(sys.argv[1]))["features"]
@@ -119,26 +142,26 @@ rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 assert not [r for r in rows if r["kind"] == "context_nudge_accepted" and r["nudged_session_id"] == "ctx-session-2"]
 EOF
 
-# Per-token default (#110): unset, the nudge is on in a session billed per token,
-# decided from metadata when the session is pinned, and never flips mid-session.
+# Billing no longer decides the default (was #110): on with or without a
+# per-token signal; an explicit off still wins at once.
 SID="ctx-session-api"
 reset_fixture_policy
 transcript "$T" 130000
 prompt "$T" ANTHROPIC_API_KEY=sk-ant-PRIVATE-KEY-CANARY
-nudged "per-token session (API key present): nudges without ORK_METER_CONTEXT_HYGIENE" 130000
+nudged "per-token session (API key present): nudges" 130000
 transcript "$T" 200000
 prompt "$T"
-nudged "pinned: the default holds for the session after the signal is gone" 200000
+nudged "no billing signal: nudges too" 200000
 transcript "$T" 270000
 prompt "$T" ORK_METER_CONTEXT_HYGIENE=off
 silent "an explicit off still wins at once"
 SID="ctx-session-sub"
 reset_fixture_policy
 transcript "$T" 130000
-prompt "$T"
-silent "no billing signal: off by default"
-prompt "$T" ANTHROPIC_API_KEY=x
-silent "a signal that appears mid-session does not turn it on"
+prompt "$T" ORK_METER_CONTEXT_HYGIENE=off
+silent "off for a new session: no nudge"
+prompt "$T" ORK_METER_CONTEXT_HYGIENE=no
+silent "any off spelling: no nudge"
 
 # Gates: Plus, mode and unreadable transcripts.
 SID="ctx-session-3"
@@ -159,9 +182,8 @@ prompt "$tmp/garbled.jsonl" "$ON"
 silent "unrecognised usage: no nudge, never a guess"
 
 # Early exit (#189): run.py ends before it imports the hook library only when
-# the lever is certainly off from the environment alone. Unset, it may default
-# on per token (#110), so only an explicit off spelling, or a mode that reads
-# off, counts. Each step that could turn such a value back on is checked.
+# the lever is certainly off from the environment alone. Unset, it is on by
+# default, so only an explicit off spelling, or a mode that reads off, counts. Each step that could turn such a value back on is checked.
 if python3 -I -B - <<'PY'
 import importlib.util, itertools, os, subprocess, sys
 root = os.getcwd()
@@ -170,9 +192,9 @@ import features, project_env, run, trace
 spec = importlib.util.spec_from_file_location("context_nudge", os.path.join(root, "hooks", "context-nudge.py"))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-name = features.OPT_INS[module.FEATURE]
-assert run.OFF_WHEN_OFF == {"context-nudge": name}, run.OFF_WHEN_OFF
-assert name in features.PER_TOKEN_DEFAULTS.values()
+(name,) = features.OPT_OUTS[module.FEATURE]
+assert run.OFF_WHEN_OFF["context-nudge"] == name, run.OFF_WHEN_OFF
+assert module.FEATURE not in features.OPT_INS and name not in features.PER_TOKEN_DEFAULTS.values()
 assert (run.ON_VALUES, run.OFF_VALUES, run.MODE_ENV) == (features.ON_VALUES, features.OFF_VALUES, features.MODE_ENV)
 # Both early-exit hooks: automatic levers, on an event without shadow capture.
 assert {module.FEATURE, "stale_guard"} <= set(features.AUTOMATIC_FEATURES)
@@ -228,25 +250,25 @@ def started(**values):
                           env=child, capture_output=True, text=True, check=True).stdout.split()
 assert started(ORK_METER_CONTEXT_HYGIENE="off") == ["False", "True"], "off: no hook library, payload consumed"
 assert started(ORK_METER_MODE="off") == ["False", "True"], "mode off: no hook library"
-assert started()[0] == "True", "unset: may default on per token, so the hook runs"
+assert started()[0] == "True", "unset: on by default, so the hook runs"
 assert started(ORK_METER_CONTEXT_HYGIENE="on")[0] == "True"
 assert started(ORK_METER_MODE="shadow")[0] == "True", "a project's shadow could be replaced: the hook runs"
 PY
 then echo "  ok   early exit: only an explicit off (or mode off) skips the hook library"; else echo "  FAIL early exit"; fails=$((fails + 1)); fi
 
-# End to end through py.sh: in a per-token session with the lever off, nothing
-# runs at all (no session store); unset, the same session nudges.
+# End to end through py.sh: with the lever off, nothing runs at all (no
+# session store); unset, the same session nudges.
 SID="ctx-session-early"
 rm -rf "$SCRATCH/ork-meter"
 reset_fixture_policy
 transcript "$T" 130000
-prompt "$T" ANTHROPIC_API_KEY=x ORK_METER_CONTEXT_HYGIENE=off
+prompt "$T" ORK_METER_CONTEXT_HYGIENE=off
 if [ "$status" -eq 0 ] && [ -z "$out" ] && [ ! -e "$SCRATCH/ork-meter" ]; then
   echo "  ok   py.sh, lever off: the hook never started (no session store)"
 else
   echo "  FAIL py.sh, lever off: $status $out"; fails=$((fails + 1))
 fi
-prompt "$T" ANTHROPIC_API_KEY=x
-nudged "py.sh, lever unset in a per-token session: the hook runs and nudges" 130000
+prompt "$T"
+nudged "py.sh, lever unset: the hook runs and nudges" 130000
 
 exit $(( fails > 0 ))

@@ -85,7 +85,7 @@ class NativeQualification(unittest.TestCase):
             self.assertIn(end, (1402, 1403))
             self.assertIn("\n%d\tevidence_%04d exact source context" % (start - 1, start - 2), first)
             self.assertNotIn("evidence_%04d" % (start - 1), first)
-            self.assertIn("Ork Meter shortened this Read of %s: it shows lines 1\u2013%d" % (path, start - 1), first,
+            self.assertIn("Ork Meter: this Read of %s shows lines 1\u2013%d" % (path, start - 1), first,
                           "the notice reaches the model")
             second = delivered_text(Fixture.requests[2])
             self.assertNotIn("unchanged", second.lower())
@@ -99,6 +99,11 @@ class NativeQualification(unittest.TestCase):
             base, plugin, work, temporary_files = host.base, host.plugin, host.work, host.scratch
             change_defaults = None
             env = host.env(mode) if mutate_defaults else host.env(mode, ORK_METER_TRIM_BUDGET_READ="1024")
+            if ast_file:
+                # The read guard's Python outline page is what these cases qualify; Read
+                # compaction, on by default since 2026-12-11, would act on the result first
+                # (tests/native_read_compact_qualification.py covers it).
+                env["ORK_METER_READ_COMPACT"] = "off"
             if mutate_defaults:
                 # The defaults come from the signed Plus policy (hooks/lib/entitlement.py),
                 # which host.env has just seeded with the contract's tunables. Seed this
@@ -160,7 +165,7 @@ class NativeQualification(unittest.TestCase):
                 delivered = json.dumps(first)
                 self.assertNotIn("evidence_0499", delivered, hook_evidence(result.stdout))
                 self.assertIn("evidence_0000 exact source context", delivered)
-                self.assertIn("Ork Meter shortened this Read of", delivered)
+                self.assertIn("Ork Meter: this Read of", delivered)
                 self.assertIn("not shown; Read with offset=", delivered)
                 self.assertNotIn("tool-output", delivered)
                 [store] = host.stores().values()
@@ -189,7 +194,7 @@ class NativeQualification(unittest.TestCase):
                 # Still trimmed under the pinned 1 KiB budget: the head, a marker and the notice.
                 self.assertNotIn("evidence_0499", json.dumps(second))
                 self.assertIn("evidence_0000 exact source context", json.dumps(second))
-                self.assertIn("Ork Meter shortened this Read of", json.dumps(second))
+                self.assertIn("Ork Meter: this Read of", json.dumps(second))
                 pins = list(temporary_files.rglob(session.POLICY_NAME))
                 self.assertEqual(len(pins), 1)
                 pin = json.loads(pins[0].read_text())

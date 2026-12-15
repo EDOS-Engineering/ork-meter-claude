@@ -13,8 +13,8 @@ the runtime uploads them (hooks/lib/savings_publish.py). This file checks:
   ledger day, so the platform's replace-as-it-grows rule holds;
 * a hook that records a saving publishes at most once a minute, SessionEnd
   always does, and both through the real hook path;
-* the first session of this version publishes the past sessions still on disk
-  (backfill), once, within its time bound;
+* the sessions still on disk are published by the sweep, whatever version
+  recorded them (tests/savings_sweep_regressions.py);
 * old files are pruned.
 """
 import json
@@ -25,7 +25,6 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import StoreCase, load, payload, run_hook  # noqa: E402
@@ -99,6 +98,19 @@ class Publish(StoreCase):
         path = savings_publish.path(self.env, sid)
         return path, json.loads(Path(path).read_text(encoding="utf-8"))
 
+    def test_a_file_dated_just_ahead_of_the_clock_is_still_recent(self):
+        """Windows: time.time() can trail the time the file system stamped."""
+        self.assertTrue(savings_publish.publish(self.env, self.store, "sess", "0.5.11"))
+        path, doc = self.published()
+        ledger.append(self.store, ledger.stamp(ledger.trimmed("Grep", 50000, 2000), "sess", "call-9"))
+        written = os.stat(path).st_mtime
+        for behind in (0.016, 1.5):
+            self.assertFalse(savings_publish.publish(self.env, self.store, "sess", "0.5.11", now=written - behind))
+            self.assertEqual(self.published()[1], doc)
+        # Dated well ahead of the clock (the clock was set back): not held off.
+        self.assertTrue(savings_publish.publish(self.env, self.store, "sess", "0.5.11", now=written - 3600))
+        self.assertEqual(self.published()[1]["kinds"]["trim"]["count"], 2)
+
     def test_throttled_unless_forced(self):
         self.assertTrue(savings_publish.publish(self.env, self.store, "sess", "0.5.11"))
         path, doc = self.published()
@@ -118,26 +130,6 @@ class Publish(StoreCase):
     def test_no_data_directory_no_file(self):
         self.assertFalse(savings_publish.publish({}, self.store, "sess", "0.5.11", force=True))
         self.assertFalse(savings_publish.publish({"CLAUDE_PLUGIN_DATA": "relative"}, self.store, "sess", "0.5.11", force=True))
-
-    def test_backfill_once_and_bounded(self):
-        stores = []
-        for n in range(3):
-            store = session.Store.for_scratchpad(str(self.root / ("past%d" % n)))
-            session.private_dir(store.path)
-            for row in rows_for("past-%d" % n):
-                ledger.append(store, row)
-            stores.append(store)
-        # Out of time: nothing is marked done, so the next session continues.
-        self.assertEqual(savings_publish.backfill(self.env, "0.5.11", time.monotonic() - 1, stores), 0)
-        self.assertFalse(os.path.exists(os.path.join(self.data, savings_publish.BACKFILL_MARKER)))
-        self.assertEqual(savings_publish.backfill(self.env, "0.5.11", time.monotonic() + 10, stores), 3)
-        for n in range(3):
-            self.assertEqual(self.published("past-%d" % n)[1]["day"], "2026-11-29")
-        self.assertTrue(os.path.exists(os.path.join(self.data, savings_publish.BACKFILL_MARKER)))
-        # Once only.
-        Path(savings_publish.path(self.env, "past-0")).unlink()
-        self.assertEqual(savings_publish.backfill(self.env, "0.5.11", time.monotonic() + 10, stores), 0)
-        self.assertFalse(os.path.exists(savings_publish.path(self.env, "past-0")))
 
     def test_prune(self):
         savings_publish.publish(self.env, self.store, "sess", "0.5.11", force=True)

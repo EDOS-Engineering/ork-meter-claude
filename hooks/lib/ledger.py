@@ -223,17 +223,23 @@ def context_nudge_accepted(context_tokens, nudged_session_id, action):
                 {"context_tokens": int(context_tokens), "nudged_session_id": nudged_session_id, "action": action})
 
 
-def stamp(row, session_id, tool_use_id=None):
+def stamp(row, session_id, tool_use_id=None, agent_id=None):
     """``row`` with the current UTC time and the session id in front: the
     line ``append`` writes. Given the hook payload's ``tool_use_id`` (a
     non-empty string), the line also carries ``tool_call_sha256``, its
     SHA-256, so two lines for one tool call can be told apart from two
     identical interventions. Lines written outside a tool-call
-    hook (scripts, session events, older versions) have no such field."""
+    hook (scripts, session events, older versions) have no such field.
+    Given the payload's ``agent_id`` (a non-empty string: the call ran in a
+    subagent), the line carries ``subagent: true``, never the id: what it
+    kept out went into the subagent's context, not the conversation's, so
+    hooks/lib/cache_reads.py does not count it as held."""
     out = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "session_id": session_id}
     out.update(row)
     if isinstance(tool_use_id, str) and tool_use_id:
         out["tool_call_sha256"] = sha256_hex(tool_use_id)
+    if isinstance(agent_id, str) and agent_id:
+        out["subagent"] = True
     return out
 
 

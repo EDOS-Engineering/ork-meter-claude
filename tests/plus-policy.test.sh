@@ -31,7 +31,7 @@ assert v["policy"]["id"] == "claude-code-defaults-2026-10-26" and plus_policy.en
 assert v["entitlement"]["state"] == "promo" and v["audience"] == REF and v["issuer"] == ORIGIN
 # The contract policy (2026-10-26) also names "polling", a lever d421a74 took out of features.LEVERS; unknown policy levers are ignored (features.enabled_features).
 assert set(features.LEVERS) <= set(v["policy"]["levers"]), "the contract policy names every lever in LEVERS"
-assert all(flag is True for flag in v["policy"]["levers"].values()), "and leaves none off (the opt-ins still need their switch)"
+assert all(flag is True for flag in v["policy"]["levers"].values()), "and leaves none off"
 known = {"%s.%s" % (lever, key) for lever, spec in features.LEVERS.items() for key in spec["tunables"]}
 assert set(v["policy"]["tunables"]) <= known, set(v["policy"]["tunables"]) - known
 for name, raw in v["policy"]["tunables"].items():
@@ -182,6 +182,7 @@ os.unlink(os.path.join(d, "plus-policy.json"))
 assert e.status(env, later) == e.NOT_ENTITLED, "the envelope removed (401/403): the legacy file no longer counts"
 ' \
   "gate/enabled/value: the policy gates every lever and supplies tunable defaults; env settings only turn things off on top" '
+import sys
 import features
 from features import RuntimeEnvironment as RE
 P = {"id": "test-policy-1", "levers": {"trim": False, "test_filter": True, "dedupe": True, "read_guard": True, "loop_guard": True,
@@ -198,12 +199,12 @@ assert features.enabled(under, "test_filter") and features.enabled(under, "dedup
 assert not features.enabled(RE({"ORK_METER_DEDUPE": "off"}, policy=P), "dedupe"), "env opt-out on top"
 assert not features.enabled(under, "cache_nudge") and not features.enabled(under, "audit"), "missing from the map: off"
 assert "no_such_lever" not in features.enabled_features(under), "unknown policy levers are ignored"
-assert not features.enabled(under, "stale_guard") and not features.enabled(under, "delta"), "opt-in: the policy alone is not enough"
-assert features.enabled(RE({"ORK_METER_STALE_GUARD": "on", "ORK_METER_DELTA": "on"}, policy=P), "stale_guard")
-assert features.enabled(RE({"ORK_METER_STALE_GUARD": "on", "ORK_METER_DELTA": "on"}, policy=P), "delta")
-assert not features.enabled(RE({"ORK_METER_DELTA": "on"}, policy=dict(P, levers=dict(P["levers"], delta=False))), "delta"), "opt-in with the policy false"
-assert not features.enabled(RE({"ORK_METER_CONTEXT_HYGIENE": "on"}, policy=P), "context_hygiene"), "an opt-in missing from the policy"
-assert features.enabled_features(under) == ["dedupe", "loop_guard", "read_guard", "test_filter"], features.enabled_features(under)
+assert features.enabled(under, "stale_guard") and features.enabled(under, "delta"), "on by default (2026-12-11): the policy alone is enough"
+assert not features.enabled(RE({"ORK_METER_STALE_GUARD": "off"}, policy=P), "stale_guard"), "env opt-out on top"
+assert not features.enabled(RE({"ORK_METER_DELTA": "off"}, policy=P), "delta"), "env opt-out on top"
+assert not features.enabled(RE({"ORK_METER_DELTA": "on"}, policy=dict(P, levers=dict(P["levers"], delta=False))), "delta"), "the policy false: off even when switched on"
+assert not features.enabled(RE({"ORK_METER_CONTEXT_HYGIENE": "on"}, policy=P), "context_hygiene"), "missing from the policy: off even when switched on"
+assert features.enabled_features(under) == ["dedupe", "delta", "loop_guard", "read_guard", "stale_guard", "test_filter"], features.enabled_features(under)
 assert features.enabled_features(RE({}, policy={"id": "x"})) == [] and features.enabled_features(RE({}, policy={"id": "x", "levers": []})) == [], "no levers map: all off"
 for mode in ("shadow", "off"):
     assert not features.enabled(RE({"ORK_METER_MODE": mode}, policy=P), "dedupe"), "mode still applies"
@@ -216,7 +217,7 @@ assert features.value(RE({"ORK_METER_TRIM_BUDGET_BASH": "1"}, policy=P), "trim",
 assert features.value(under, "trim", "budget_read") == 1024, "below the floor: the floor"
 assert features.value(under, "read_guard", "lines") == 1500, "above the ceiling: the ceiling"
 assert features.value(under, "read_guard", "compact") == 0 and features.value(RE({"ORK_METER_READ_COMPACT": "on"}, policy=P), "read_guard", "compact") == 1
-assert features.value(RE({}, policy=dict(P, tunables={"read_guard.compact": 2})), "read_guard", "compact") == 0, "a switch takes 0 or 1 only: anything else is the built-in default (off)"
+assert features.value(RE({}, policy=dict(P, tunables={"read_guard.compact": 2})), "read_guard", "compact") == 1, "a switch takes 0 or 1 only: anything else is the built-in default (on)"
 assert features.value(under, "cache_nudge", "tokens") == 40000, "a string is not a number"
 assert features.value(under, "loop_guard", "warn") == 3, "a bool is not a number"
 assert features.value(under, "loop_guard", "stop") == 4 and features.value(RE({"ORK_METER_LOOP_STOP": "off"}, policy=P), "loop_guard", "stop") == 4, "off means unset: the policy default"
@@ -225,18 +226,22 @@ assert features.value(under, "context_hygiene", "tokens") == 120000, "a float: i
 assert features.value(RE({}, policy={"id": "x", "tunables": "junk"}), "trim", "budget_bash") == 12288
 assert features.policy_settings(under)["ORK_METER_TRIM_BUDGET_BASH"] == "32768", "a pin taken from a gated environment records the policy default"
 assert features.policy_settings(plain)["ORK_METER_TRIM_BUDGET_BASH"] == "12288"
-# Status line: the policy id, and the reason trim is off.
+# What the policy pins (tests/pin_summary.py): its id, and the reason trim is off.
+sys.path.insert(0, "tests")
+import pin_summary
 on = RE({}, policy=dict(P, levers=dict(P["levers"], trim=True)))
-assert features.status_line(on) == "Ork Meter trim: on (Bash 32K, Read 1K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K). Policy test-policy-1.", features.status_line(on)
-assert features.status_line(under) == "Ork Meter trim: off (policy test-policy-1)."
-assert features.status_line(RE({"ORK_METER_TRIM": "off"}, policy=dict(P, levers=dict(P["levers"], trim=True)))) == "Ork Meter trim: off (ORK_METER_TRIM=off)."
-assert features.status_line({}) == "Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K)."
-assert features.policy_id(RE({}, policy={"id": "a b" + chr(10) + "c" * 80})) == "ab" + "c" * 62 and features.policy_id({}) is None
+assert pin_summary.summary(on) == "Ork Meter trim: on (Bash 32K, Read 1K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K). Policy test-policy-1.", pin_summary.summary(on)
+assert pin_summary.summary(under) == "Ork Meter trim: off (policy test-policy-1)."
+assert pin_summary.summary(RE({"ORK_METER_TRIM": "off"}, policy=dict(P, levers=dict(P["levers"], trim=True)))) == "Ork Meter trim: off (ORK_METER_TRIM=off)."
+assert pin_summary.summary({}) == "Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K)."
+assert pin_summary.policy_id(RE({}, policy={"id": "a b" + chr(10) + "c" * 80})) == "ab" + "c" * 62 and pin_summary.policy_id({}) is None
+# The line for the person names none of it: savings on (some lever on) says nothing here; the savings line speaks.
+assert features.status_line(on) is None and features.status_line(under) is None and features.status_line({}) is None
 ' \
   "gate: reads the files once and threads the policy; legacy entitlement applies the built-in defaults" '
 import json, os, sys, tempfile
 sys.path.insert(0, "tests")
-import entitlement, features, plus_policy_sign as signer
+import entitlement, features, pin_summary, plus_policy_sign as signer
 d = tempfile.mkdtemp(); env = {"CLAUDE_PLUGIN_DATA": d}
 signer.install(d, policy={"id": "gate-test", "levers": {"dedupe": True, "loop_guard": True}, "tunables": {"loop_guard.warn": 7}})
 live = features.gate(env)
@@ -245,7 +250,7 @@ assert features.enabled_features(live) == ["dedupe", "loop_guard"] and features.
 assert features.enabled_features(features.gate(dict(env, ORK_METER_DEDUPE="off"))) == ["loop_guard"]
 assert features.enabled_features(features.gate(dict(env, ORK_METER_TRIM="on", ORK_METER_NUDGES="on"))) == ["dedupe", "loop_guard"], "env cannot add levers"
 assert features.enabled_features(features.RuntimeEnvironment(live, ("dedupe",))) == ["loop_guard"], "the circuit keeps the policy"
-assert features.status_line(live) == "Ork Meter trim: off (policy gate-test)."
+assert pin_summary.summary(live) == "Ork Meter trim: off (policy gate-test)." and features.status_line(live) is None
 signer.install(d, optimize=False, state="free", until=None, policy={"id": "gate-test", "levers": {"dedupe": True}})
 free = features.gate(env)
 assert free.entitlement == entitlement.NOT_ENTITLED and free.policy is None and features.enabled_features(free) == []
@@ -260,16 +265,16 @@ assert features.gate(env, entitlement.LEGACY_UNTIL).entitlement == entitlement.N
 '
 
 features_file="$XDG_STATE_HOME/ork-meter/plugin-features.json"
-# The status line is built but stripped with every systemMessage at the emission boundary
-# (hooks/lib/native_text.py clean_reply): SessionStart is silent, and the policy in force is read
-# back from the session pin the hook wrote, as the hook computes it (features.status_line).
-pinned_status() { # [VAR=value ...]: the status line for the pinned session policy
+# SessionStart is silent with savings on and nothing saved yet (the person's lines name results
+# only), and the policy in force is read back from the session pin the hook wrote, described
+# by tests/pin_summary.py.
+pinned_status() { # [VAR=value ...]: the levers of the pinned session policy (tests/pin_summary.py)
   env "$@" python3 -I -c 'import os, sys
-sys.path.insert(0, "hooks/lib")
-import features, policy, session
+sys.path.insert(0, "hooks/lib"); sys.path.insert(0, "tests")
+import features, pin_summary, policy, session
 store = session.Store.for_scratchpad(os.environ["SCRATCH"])
 gated = features.gate(dict(os.environ))
-print(features.status_line(features.carried(policy.for_store(store, gated), gated)))'
+print(pin_summary.summary(features.carried(policy.for_store(store, gated), gated)))'
 }
 status_is() { # <name> <python expression over `s`> [VAR=value ...]
   local name=$1 expr=$2 s
@@ -282,12 +287,12 @@ status_is() { # <name> <python expression over `s`> [VAR=value ...]
   fi
 }
 # End to end. The lib.sh default is the signer's claude-code policy (tests/plus_policy_sign.py DEFAULT_POLICY,
-# 2026-10-22 since d421a74): every lever named, the opt-ins still off without their switch.
+# 2026-10-22 since d421a74): every lever named, all on by default (2026-12-11).
 reset_fixture_policy
 run_hook trim-session.py sessionstart.startup.json
-silent "contract policy: SessionStart is silent (the status line is stripped at the boundary)"
-status_is "contract policy: the pinned status line names it" 's == "Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K). Policy claude-code-defaults-2026-10-22."'
-assert "contract policy: plugin-features.json lists every lever but the opt-ins" "json.load(open('$features_file'))['features'] == sorted(['audit', 'cache_nudge', 'dedupe', 'loop_guard', 'read_guard', 'test_filter', 'trim'] )"
+silent "contract policy: SessionStart is silent (savings on and nothing to report)"
+status_is "contract policy: the session pin names it" 's == "Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K). Policy claude-code-defaults-2026-10-22."'
+assert "contract policy: plugin-features.json lists every lever" "json.load(open('$features_file'))['features'] == sorted(['audit', 'cache_nudge', 'context_hygiene', 'dedupe', 'delta', 'loop_guard', 'read_guard', 'stale_guard', 'test_filter', 'trim'])"
 run_hook trim-tool-output.py posttooluse.bash.large.json
 assert "contract policy: a large Bash result is trimmed" '"updatedToolOutput" in o["hookSpecificOutput"]'
 
@@ -298,7 +303,7 @@ write_entitlement true active '"2099-01-01T00:00:00Z"' "$policy"
 reset_fixture_policy
 run_hook trim-session.py sessionstart.startup.json
 silent "trim off by policy: SessionStart is silent"
-status_is "trim off by policy: the pinned status line says which policy" 's == "Ork Meter trim: off (policy no-trim-2026)."'
+status_is "trim off by policy: the session pin says which policy" 's == "Ork Meter trim: off (policy no-trim-2026)."'
 run_hook trim-tool-output.py posttooluse.bash.large.json
 silent "trim off by policy: a large Bash result passes through untouched"
 run_hook trim-tool-output.py posttooluse.bash.large.json ORK_METER_TRIM=on ORK_METER_MODE=reduce

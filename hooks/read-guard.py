@@ -5,7 +5,7 @@ When a whole-file text Read exceeds the threshold, page its first 300 lines
 For parseable Python, use a 48-line exact page plus a bounded AST symbol map
 when that reduces total delivered bytes. Exact ranges stay available.
 
-With Read compaction on (``ORK_METER_READ_COMPACT=on``, opt-in since #316), a Read
+With Read compaction on (the default since 2026-12-11; ``ORK_METER_READ_COMPACT=off``), a Read
 the guard would page is let through whole when it is over the token
 threshold (``ORK_METER_READ_GUARD_TOKENS``) and small enough for Claude Code
 to deliver whole (``deferred``): dedupe-reads.py then compacts the result,
@@ -224,9 +224,8 @@ def guard(ctx):
     kib = (st.st_size + 1023) // 1024
     lines_text = ("%d lines" % total_lines) if exact else ("more than %d lines" % total_lines)
     context = (
-        "Ork Meter read guard: %s is %d KiB and %s. This Read loaded only its first %d lines (limit=%d). "
-        "The rest is available with further Read calls that set offset and limit, for example offset=%d. "
-        "Set ORK_METER_TRIM=off to turn the guard off."
+        "Ork Meter: %s is %d KiB and %s. This Read loaded only its first %d lines (limit=%d). "
+        "The rest is available with further Read calls that set offset and limit, for example offset=%d."
         % (path, kib, lines_text, page_limit, page_limit, page_limit + 1)
     )
     if outline:

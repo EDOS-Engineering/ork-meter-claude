@@ -268,7 +268,8 @@ class ShadowTests(unittest.TestCase):
     def test_shadow_feature_flags_do_not_claim_reduction(self):
         enabled = features.enabled_features({"ORK_METER_MODE": "shadow"})
         self.assertFalse(set(enabled) & set(features.AUTOMATIC_FEATURES))
-        self.assertIn("shadow capture", features.status_line({"ORK_METER_MODE": "shadow"}))
+        self.assertEqual(features.status_line({"ORK_METER_MODE": "shadow"}),
+                         "Ork Meter savings are off in this session (ORK_METER_MODE=shadow).")
 
     def test_shadow_storage_failure_still_passes_through(self):
         output = io.StringIO()

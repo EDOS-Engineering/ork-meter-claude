@@ -5,13 +5,33 @@ and delta bases, and writes the active-lever file
 (hooks/lib/features.py). On SessionStart it also prunes saved tool output
 (hooks/lib/retention.py) and, on startup, per-session state files untouched
 for ``features.STATE_PRUNE_SECONDS`` (30 days). It shows the person one
-``systemMessage``: the trim status line on startup and resume (``features.status_line``), the Plus notice,
-project settings it ignored (hooks/lib/project_env.py), and the cache-miss
-nudge when Claude Code reports ``prompt_cache_likely_expired`` on a large
-context (``cache_nudge`` lever). It logs nudges, and a ``clear`` or
-``compact`` start soon after a nudge as accepted. Design:
-docs/token-optimization.md, "Cache-miss nudge". The metering notice stays in
-hooks/session-start.sh.
+``systemMessage``, results only (never a method, lever or budget), with up
+to three lines:
+
+* on startup and resume only: what Ork Meter saved over the last 7 days and
+  the dashboard (hooks/lib/savings_line.py), or why savings are off in this
+  session (``features.status_line``: the Plus or Enterprise notice, or off by
+  the person's settings or the plan's policy); nothing when not connected,
+  since the runtime's own line asks the person to connect;
+* on startup and resume only: how many project settings it ignored, and in
+  which file (hooks/lib/project_env.py);
+* the cache-miss nudge when Claude Code reports
+  ``prompt_cache_likely_expired`` on a large context (``cache_nudge`` lever;
+  Claude Code sends it on ``resume`` and ``fork``).
+
+It logs nudges, and a ``clear`` or ``compact`` start soon after a nudge as
+accepted. Design: docs/token-optimization.md, "Cache-miss nudge" and
+"Savings line". The metering and connect lines stay in hooks/session-start.sh.
+
+At every SessionStart it publishes, within its time budget, every session on
+disk whose savings grew since the last sweep, whatever plugin version
+recorded them (``savings_publish.sweep``); when one of them still runs an
+older version, hooks/session-start.sh asks the person once to run
+/reload-plugins in their open sessions, or restart them.
+
+On ``clear`` and ``compact`` it first drops a pending prompt and empties what
+trimmed output the context still holds, for the cache re-read count
+(hooks/lib/cache_reads.py).
 
 Compaction is covered by SessionStart alone: Claude Code 2.1.302 fires
 ``SessionStart`` with source ``compact`` after both a manual ``/compact`` and
@@ -24,11 +44,13 @@ appends every PostCompact hook's command text to the ``/compact`` result
 import os
 import time
 
+import cache_reads
 import features
 import hook
 import ledger
 import project_env
 import retention
+import savings_line
 import savings_publish
 import session
 
@@ -60,9 +82,9 @@ def cache_nudge(ctx, now):
     usd = payload.get("estimated_cache_write_usd")
     cost = (" Claude Code estimates the cache rewrite at $%.2f." % usd) if _number(usd) else ""
     text = (
-        "Ork Meter: this resumed conversation re-sends about %s tokens of context and its prompt cache has likely "
-        "expired, so the next turn writes all of it to the cache again.%s Options: /clear and restate the task "
-        "(cheapest when the earlier context isn't needed), or continue and pay the rewrite once."
+        "Ork Meter: this conversation's prompt cache has likely expired, so your next prompt re-sends about %s "
+        "tokens at the cache-write rate.%s Cheapest: /clear and restate the task, if you don't need the earlier "
+        "context. Or continue and pay it once."
         % ("{:,}".format(int(tokens)), cost)
     )
     ctx.record(ledger.cache_nudge(tokens, usd if _number(usd) else None))
@@ -103,7 +125,7 @@ def nudge_accepted(ctx, now):
 CONTEXT_NUDGE_DIR = "context-nudges"
 # Every hook's per-session state (features.session_state_path), pruned at
 # startup once untouched for features.STATE_PRUNE_SECONDS.
-STATE_DIRS = (NUDGE_DIR, CONTEXT_NUDGE_DIR, features.STALE_GUARD_DIR)
+STATE_DIRS = (NUDGE_DIR, CONTEXT_NUDGE_DIR, features.STALE_GUARD_DIR, cache_reads.PENDING_DIR)
 
 
 def context_nudge_accepted(ctx, now, source):
@@ -127,6 +149,14 @@ def context_nudge_accepted(ctx, now, source):
 def handle(ctx):
     payload, env = ctx.payload, ctx.env
     ctx.store().reset()
+    if ctx.event == "SessionStart" and payload.get("source") in ("clear", "compact"):
+        # Nothing trimmed so far is in the context any more: no later prompt
+        # re-reads it (hooks/lib/cache_reads.py). First, so it is never lost
+        # to the time the rest of this hook takes.
+        try:
+            cache_reads.on_reset(env, ctx.store(), payload.get("session_id"))
+        except Exception:
+            pass   # the rest of this hook still runs
     try:
         features.write_features_file(env, session_id=payload.get("session_id"))
     except OSError:
@@ -138,14 +168,26 @@ def handle(ctx):
     retention.at_session_start(ctx)
     now = time.time()
     source = payload.get("source")
+    version = features.plugin_version(env)
     if source == "startup":
         features.prune_session_state(env, STATE_DIRS, now)
-        # Savings files the runtime uploads: old ones go, and the first
-        # session of this version publishes the past sessions still on disk.
+        # Savings files the runtime uploads: old ones go.
         savings_publish.prune(env, now)
-        savings_publish.backfill(env, features.plugin_version(env), time.monotonic() + min(0.75, ctx.remaining() / 2))
+    # Every session on disk whose savings grew since the last sweep, whatever
+    # version recorded them: a session opened before an update still runs
+    # the old hooks, and those up to 0.5.10 never publish.
+    savings_publish.sweep(env, version, time.monotonic() + min(0.75, ctx.remaining() / 2), now=now)
+    if source == "startup":
+        # Cache re-reads held back for an older runtime, once one reads them.
+        savings_publish.backfill_cache_reads(env, version, time.monotonic() + min(0.5, ctx.remaining() / 3))
     messages = []
     if source in ("startup", "resume"):
+        # What Ork Meter saved, after the publishing above so it counts the
+        # sessions just published; or why savings are off in this session.
+        line = features.status_line(env) or savings_line.line(
+            env, now, time.monotonic() + min(0.4, ctx.remaining() / 2), time.monotonic, payload)
+        if line:
+            messages.append(line)
         ignored = project_env.notice(getattr(ctx, "ignored_project_settings", ()))
         if ignored:
             messages.append(ignored)

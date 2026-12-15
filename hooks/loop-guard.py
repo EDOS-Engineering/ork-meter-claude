@@ -3,8 +3,9 @@
 Counts failures per session in the store's ``failures.json``, keyed by the
 SHA-256 of ``tool_name`` plus the JSON of ``tool_input`` (the input itself is
 not stored), under ``failures.json.lock``. At the ``loop_guard`` lever's
-``warn`` count it tells the person and Claude; at its optional ``stop`` count
-it returns ``continue: false``. Thresholds: hooks/lib/features.py. Counters
+``warn`` count, and each multiple of it, it tells the person (a
+``systemMessage``); at its optional ``stop`` count it also returns
+``continue: false``, saying why to the person. Thresholds: hooks/lib/features.py. Counters
 reset at session start and after compaction (hooks/trim-session.py).
 """
 
@@ -46,7 +47,7 @@ def handle(ctx):
     reply = {}
     if count == warn_at or (count > warn_at and (count - warn_at) % warn_at == 0):
         reply.update(hook.system_message(
-            "Ork Meter loop guard: the same %s call (identical input) has now failed %d times "
+            "Ork Meter: the same %s call (identical input) has now failed %d times "
             "this session. Each retry re-sends the failure to the model." % (tool, count)))
         reply.update(hook.additional_context(
             ctx.event,
@@ -55,8 +56,10 @@ def handle(ctx):
             % (tool, count)))
         ctx.record(ledger.loop(tool, count, stopped=False))
     if stop_at is not None and count >= stop_at:
-        reply.update(hook.system_message(None, stop=(
-            "Ork Meter loop guard stopped the session: the same %s call failed %d times "
-            "(ORK_METER_LOOP_STOP=%d). Review the failure before continuing." % (tool, count, stop_at))))
+        # In the systemMessage, for the person: a ``stopReason`` stays in the
+        # conversation for Claude, so the emission boundary drops it.
+        reply.update(hook.system_message(
+            "Ork Meter stopped this turn: the same %s call has failed %d times this session. "
+            "Review the failure before continuing." % (tool, count), stop=True))
         ctx.record(ledger.loop(tool, count, stopped=True))
     return reply or None

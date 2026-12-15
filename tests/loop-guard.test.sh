@@ -9,12 +9,12 @@ silent "first failure: silent"
 run_hook loop-guard.py posttoolusefailure.bash.json
 silent "second failure: silent"
 run_hook loop-guard.py posttoolusefailure.bash.json
-# The warning is a systemMessage plus additionalContext; hook.run's emission boundary (native_text.clean_reply)
-# keeps neither, so a warning leaves stdout empty and shows as its loop_warning ledger row.
+# The warning is a systemMessage for the person (hook.run's emission boundary, native_text.clean_reply,
+# keeps it and drops anything for Claude); its loop_warning ledger row records it.
 warned() { # <name> <failures>
-  assert "$1" 'out == "" and (lambda r: r["kind"] == "loop_warning" and r["failures"] == '"$2"')(__import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1]))'
+  assert "$1" 'o == {"systemMessage": "Ork Meter: the same Bash call (identical input) has now failed '"$2"' times this session. Each retry re-sends the failure to the model."} and (lambda r: r["kind"] == "loop_warning" and r["failures"] == '"$2"')(__import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1]))'
 }
-warned "third identical failure: warning recorded, nothing emitted, no stop" 3
+warned "third identical failure: the person is warned, no stop" 3
 run_hook loop-guard.py posttoolusefailure.bash.json
 silent "fourth: silent (warns again at multiples of 3)"
 
@@ -31,7 +31,7 @@ silent "interrupted call: not counted"
 # Hard stop at a user-set threshold; never without it.
 reset_fixture_policy
 run_hook loop-guard.py posttoolusefailure.bash.json ORK_METER_LOOP_STOP=5
-assert "ORK_METER_LOOP_STOP=5 at the fifth failure: continue false; the stopReason is not kept at emission" 'o == {"continue": False}'
+assert "ORK_METER_LOOP_STOP=5 at the fifth failure: continue false, and the person is told why (no stopReason, which Claude would read)" 'o == {"continue": False, "systemMessage": "Ork Meter stopped this turn: the same Bash call has failed 5 times this session. Review the failure before continuing."}'
 run_hook loop-guard.py posttoolusefailure.bash.json ORK_METER_LOOP_STOP=off
 warned "sixth failure, immediate stop opt-out: warning only" 6
 run_hook loop-guard.py posttoolusefailure.bash.json ORK_METER_LOOP_GUARD=off

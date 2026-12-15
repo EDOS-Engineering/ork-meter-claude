@@ -98,12 +98,12 @@ with open(sys.argv[1], "w") as f:
         if i == 340:
             f.write("def later():\n    return 3\n")
 EOF
-export FILE="$tmp/medium.py"; run_hook read-guard.py pretooluse.read.plain.json
-assert "medium Python read, compaction off by default (#316): AST map activates below ordinary guard threshold (outline page limit)" 'o["hookSpecificOutput"]["updatedInput"]["limit"] == 48'
+export FILE="$tmp/medium.py"; run_hook read-guard.py pretooluse.read.plain.json ORK_METER_READ_COMPACT=off
+assert "medium Python read, compaction off: AST map activates below ordinary guard threshold (outline page limit)" 'o["hookSpecificOutput"]["updatedInput"]["limit"] == 48'
 last_kind "medium Python read: the outline is not emitted (clean_reply); a read_guard row is recorded" read_guard
-reset_fixture_policy   # a switch turned on takes effect from the next session
-export FILE="$tmp/medium.py"; run_hook read-guard.py pretooluse.read.plain.json ORK_METER_READ_COMPACT=on
-silent "medium Python read, compaction opted in: let through whole for Read compaction on its result"
+reset_fixture_policy   # a new session: compaction is on by default (2026-12-11)
+export FILE="$tmp/medium.py"; run_hook read-guard.py pretooluse.read.plain.json
+silent "medium Python read, compaction on by default: let through whole for Read compaction on its result"
 python3 - "$tmp/compact.py" <<'EOF'
 import sys
 with open(sys.argv[1], "w") as f:

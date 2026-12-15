@@ -39,7 +39,10 @@ class Regressions(unittest.TestCase):
                     self.assertIsNone(module.handle(ctx))
                 reply = module.handle(ctx)
                 self.assertIs(reply["continue"], False)
-                self.assertNotIn("systemMessage", reply)
+                # The person is told why; nothing for Claude (no stopReason).
+                self.assertEqual(reply["systemMessage"], "Ork Meter stopped this turn: the same Bash call has failed "
+                                 "%d times this session. Review the failure before continuing." % stop)
+                self.assertNotIn("stopReason", reply)
                 rows = [json.loads(line) for line in Path(ctx.store().ledger_path).read_text().splitlines()]
                 self.assertEqual(rows[-1]["kind"], "loop_stop")
                 self.assertEqual(rows[-1]["failures"], stop)

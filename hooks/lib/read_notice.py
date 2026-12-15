@@ -21,10 +21,10 @@ import re
 MARKER = "… lines %d–%d not shown; Read with offset=%d"
 MARKER_RE = re.compile(r"^… lines (\d+)–(\d+) not shown; Read with offset=(\d+)$")
 
-PAGE = ("Ork Meter shortened this Read of {path}: it shows lines {first}–{last} of {total}. "
+PAGE = ("Ork Meter: this Read of {path} shows lines {first}–{last} of {total}. "
         "Lines {next}–{total} are not shown (the last line of the result marks them); "
         "Read with offset={next} to see them.")
-COMPACT = ("Ork Meter compacted this Read of {path}: {elided} of its {total} lines are not shown, in "
+COMPACT = ("Ork Meter: this Read of {path} leaves out {elided} of its {total} lines, in "
            "{ranges} ranges. Each range is one line '… lines A–B not shown; Read with offset=A' followed "
            "by empty numbered lines that are NOT empty in the file; every other line is exact at its own number. "
            "Read a range with offset and limit before editing it; a Write rebuilt from this view is refused.")
@@ -34,7 +34,7 @@ UNCHANGED = ("Ork Meter: {path} is unchanged since your earlier Read of it for t
 REST = ("Ork Meter: your earlier Read of {path} showed only part of it, so this Read was sent with "
         "offset={first} and shows the lines you had not seen, {first}–{last} of {total}.")
 REST_MORE = REST + " Lines {next}–{total} are still not shown; Read with offset={next} to see them."
-DELTA = ("Ork Meter delta: {path} changed since its earlier full Read in this conversation. This result is "
+DELTA = ("Ork Meter: {path} changed since your earlier full Read of it in this conversation. This result is "
          "not the file: it is a unified diff against that earlier result ({hunks} hunks, +{added}/-{removed} "
          "lines). Its @@ headers give real line numbers; its left-margin numbers are not file line numbers. "
          "Read with offset and limit for exact current lines.")

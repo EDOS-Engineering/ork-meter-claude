@@ -58,7 +58,7 @@ class FilterNote(unittest.TestCase):
             filtered, omitted = trimmer.filter_test_output(text)
             self.assertEqual(omitted, 300)
             note = filtered.rstrip("\n").rsplit("\n", 1)[1]
-            self.assertEqual(note, "… [Ork Meter test filter: 300 passing-test lines omitted; "
+            self.assertEqual(note, "… [Ork Meter: 300 passing-test lines not shown; "
                                    "every other line is shown, including the summary]")
             self.assertNotIn("recover", filtered.lower())
             # Every line that is not a passing-test line is still there.
@@ -69,7 +69,7 @@ class FilterNote(unittest.TestCase):
     def test_note_claims_only_what_holds(self):
         passes = "".join("tests/test_x.py::test_%d PASSED\n" % i for i in range(20))
         note = lambda text: trimmer.filter_test_output(text)[0].rstrip("\n").rsplit("\n", 1)[1]
-        head = "… [Ork Meter test filter: 20 passing-test lines omitted; "
+        head = "… [Ork Meter: 20 passing-test lines not shown; "
         cases = {
             "collected 21 items\n" + passes + "tests/test_x.py::test_bad FAILED\n": "every other line is shown]",
             "collected 21 items\n" + passes + "== 1 failed, 20 passed in 0.1s ==\n": "every other line is shown, including the summary]",
@@ -91,7 +91,7 @@ class FilterNote(unittest.TestCase):
         self.assertIn("every other line is shown", trimmed)
         swapped = trimmer.after_trim(trimmed)
         self.assertNotIn("every other line", swapped)
-        self.assertIn("%d passing-test lines omitted; other lines trimmed where marked]" % omitted, swapped)
+        self.assertIn("%d passing-test lines not shown; other lines not shown where marked]" % omitted, swapped)
         # Unchanged when there is no filter note to swap.
         self.assertEqual(trimmer.after_trim("plain"), "plain")
 
@@ -107,7 +107,7 @@ class FilterNote(unittest.TestCase):
             stdout = reply["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
             # hook.run's emission boundary (native_text.source_output) keeps only received
             # lines: the filter's note and the "Full output:" line never reach the model.
-            self.assertNotIn("passing-test lines omitted", stdout)
+            self.assertNotIn("passing-test lines not shown", stdout)
             self.assertNotIn("Full output: ", stdout)
             self.assertNotIn("recover", stdout.lower())
             self.assertNotIn("additionalContext", reply["hookSpecificOutput"])
@@ -145,7 +145,7 @@ class Capture(StoreCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         output = result.stdout.decode()
         self.assertTrue(output.startswith("Full output: "), output[:200])
-        self.assertIn("300 passing-test lines omitted; every other line is shown, including the summary]", output)
+        self.assertIn("300 passing-test lines not shown; every other line is shown, including the summary]", output)
         self.assertNotIn("recover", output.lower())
         artifact = output.split("\n", 1)[0].split("Full output: ", 1)[1].rsplit(" (", 1)[0]
         self.assertEqual(Path(artifact).read_text(encoding="utf-8"), self.original)
@@ -187,7 +187,7 @@ class Capture(StoreCase):
             % self.original.encode(), encoding="utf-8")
         result = run_like_bash_tool(self.wrapper("--scratchpad", str(self.scratch)), env=self.env, cwd=self.root, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr[-500:])
-        self.assertIn(b"300 passing-test lines omitted; other lines trimmed where marked]", result.stdout)
+        self.assertIn(b"300 passing-test lines not shown; other lines not shown where marked]", result.stdout)
         self.assertNotIn(b"every other line is shown", result.stdout)
 
     def test_session_ids_must_be_plain_names(self):
@@ -206,7 +206,7 @@ class Capture(StoreCase):
         result = run_like_bash_tool(self.wrapper(), env=env, cwd=self.root, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         # Entitled through CLAUDE_PLUGIN_DATA alone: the output was reduced.
-        self.assertIn(b"passing-test lines omitted", result.stdout)
+        self.assertIn(b"passing-test lines not shown", result.stdout)
         stores = list(temp.glob("*/b1-session/ork-meter/tool-output/*.json"))
         self.assertEqual(len(stores), 1, list(temp.rglob("*")))
         missing = subprocess.run(self.wrapper(), capture_output=True, cwd=self.root, timeout=30,

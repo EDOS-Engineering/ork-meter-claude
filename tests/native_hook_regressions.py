@@ -21,7 +21,11 @@ class NativeHooks(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        # The savings line off: a startup publishes the sessions under the system temp
+        # directories (session.SYSTEM_TEMP_BASES), real ones on a developer's computer, and the
+        # line would count them (tests/savings_line_regressions.py tests it with those replaced).
         self.env = clean_environ(dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "state")))
+        self.env["ORK_METER_SAVINGS_LINE"] = "off"
         self.payload = {"hook_event_name": "SessionStart", "source": "startup", "session_id": "native-test",
                         "scratchpad_dir": str(self.root / "scratch")}
 
@@ -41,8 +45,8 @@ class NativeHooks(unittest.TestCase):
         self.assertEqual(self.run_hook("trim-session.py", json.dumps(self.payload)), "")
 
     def test_startup_writes_private_session_state(self):
-        # The status line is stripped with every systemMessage at the emission boundary
-        # (native_text.clean_reply): a startup is silent, and its work shows in the state it wrote.
+        # Savings on with nothing to report: a startup is silent, and its work shows in the
+        # state it wrote.
         self.assertEqual(self.run_hook("trim-session.py", json.dumps(self.payload)), "")
         state = json.loads((self.root / "state/ork-meter/plugin-features.json").read_text())
         self.assertIn("trim", state["features"])
@@ -51,8 +55,8 @@ class NativeHooks(unittest.TestCase):
     def test_imports_ignore_current_directory_and_pythonpath(self):
         (self.root / "features.py").write_text('raise RuntimeError("untrusted import")\n')
         env = dict(self.env, PYTHONPATH=str(self.root))
-        # Silent like every startup (clean_reply); the lever file proves the real features
-        # module ran, since the planted one raises on import.
+        # Silent like the startup above; the lever file proves the real features module ran,
+        # since the planted one raises on import.
         self.assertEqual(self.run_hook("trim-session.py", json.dumps(self.payload), env), "")
         state = json.loads((self.root / "state/ork-meter/plugin-features.json").read_text())
         self.assertIn("trim", state["features"])

@@ -220,7 +220,7 @@ def main(argv=None):
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--session", help="default: $CLAUDE_CODE_SESSION_ID, which Claude Code sets for Bash commands")
     location.add_argument("--scratchpad")
-    parser.add_argument("--full", action="store_true", help="emit exact original streams without reduction")
+    parser.add_argument("--full", action="store_true", help="emit the exact original streams in full")
     parser.add_argument("--call-id", help="optional originating tool-call identity")
     parser.add_argument("--cancel-file", help="cancel the command tree when this path exists; never executes if already present")
     parser.add_argument("--plugin-data", help="the plugin data directory holding entitlement.json (Ork Meter Plus)")
