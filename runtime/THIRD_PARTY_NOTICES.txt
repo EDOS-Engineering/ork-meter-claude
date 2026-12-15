@@ -2,8 +2,8 @@ Third-party notices for the Ork Meter plugin runtime
 (runtime/<os>-<arch>/ork-meter-plugin-runtime, .exe on Windows).
 
 The runtime is cmd/claude-plugin-runtime of EDOS-Engineering/ork-meter at
-2ed9c45e4e5dd336fcee7e9fb683d7ff267c5bf9,
-built with CGO_ENABLED=0 and go1.26.11. It statically links the
+f4e1678731e3d4175116318d9540a6bbfe7bfadb,
+built with CGO_ENABLED=0 and go1.27.5. It statically links the
 Go standard library and the 13 Go module(s) below, listed by
 `go list -deps` for each target with that toolchain. Each is licensed under
 the terms reproduced here.
@@ -518,7 +518,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-golang.org/x/sync v0.20.0: LICENSE
+golang.org/x/sync v0.24.0: LICENSE
 ==============================================================================
 
 Copyright 2009 The Go Authors.
@@ -550,7 +550,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-golang.org/x/sync v0.20.0: PATENTS
+golang.org/x/sync v0.24.0: PATENTS
 ==============================================================================
 
 Additional IP Rights Grant (Patents)
@@ -577,7 +577,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ==============================================================================
-golang.org/x/sys v0.47.0: LICENSE
+golang.org/x/sys v0.49.0: LICENSE
 ==============================================================================
 
 Copyright 2009 The Go Authors.
@@ -609,7 +609,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-golang.org/x/sys v0.47.0: PATENTS
+golang.org/x/sys v0.49.0: PATENTS
 ==============================================================================
 
 Additional IP Rights Grant (Patents)
