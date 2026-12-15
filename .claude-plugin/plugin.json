@@ -1,7 +1,7 @@
 {
   "name": "ork-meter",
   "displayName": "Ork Meter for Claude Code",
-  "version": "0.5.12-dev",
+  "version": "0.5.12",
   "description": "Connect once to Ork Meter, then capture token-counter metadata automatically in normal Claude Code sessions. Browser pairing, secure credential storage, receiving status and reversible disconnect. With Ork Meter Plus (trial included) on a connected account, it also cuts the tokens your sessions spend, on this computer, and reports what it saved: tokens saved, cache re-reads avoided and what they were worth, every estimate labelled as an estimate.",
   "author": {
     "name": "EDOS",
