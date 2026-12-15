@@ -1,6 +1,6 @@
 """UserPromptSubmit hook: hold a prompt that would re-send an expired cache.
 
-The stale-context guard (``stale_guard`` lever, opt-in; tunables in
+The stale-context guard (``stale_guard`` lever, on by default; tunables in
 hooks/lib/features.py). When the last main-conversation turn
 (``measure.last_turn``: token counts, time and cache lifetime, no message
 content) is older than its cache lifetime and its context is over the
@@ -60,9 +60,11 @@ def handle(ctx):
     session.write_json(path, {"session_id": session_id, "episode": turn["timestamp"], "continued": False,
                               "ts": time.time()})
     ctx.record(ledger.stale_guard(turn["tokens"], minutes))
-    return {"decision": "block", "reason": (
-        "Ork Meter: this conversation's prompt cache expired (last reply %s ago), so this prompt would re-send "
-        "about %s tokens at the cache-write rate. Cheapest: /clear and restate the task. To keep the thread: "
-        "/compact with a focus (re-sends once, then continues small). To continue as is: submit the prompt again "
-        "(press Up to recall it); it won't be held twice. ORK_METER_STALE_GUARD=off turns this off."
-        % (idle_text(minutes), "{:,}".format(int(turn["tokens"]))))}
+    # The person reads why in the systemMessage, the one prose field the
+    # emission boundary passes (native_text.clean_reply); a block's ``reason``
+    # does not pass it.
+    return {"decision": "block", "systemMessage": (
+        "Ork Meter held this prompt: the conversation's prompt cache expired (last reply %s ago), so it would "
+        "re-send about %s tokens at the cache-write rate. Cheapest: /clear and restate the task. To keep the "
+        "thread: /compact with a focus. To send it as it is: submit it again (press Up to recall it); it won't be "
+        "held twice." % (idle_text(minutes), "{:,}".format(int(turn["tokens"]))))}

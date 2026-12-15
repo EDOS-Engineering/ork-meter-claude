@@ -130,8 +130,9 @@ the total. Then:
 /ork-meter:savings
 ```
 
-Expected: at least one trim in this session, labelled as an estimate, next to
-the session's measured usage, with no percentage saved.
+Expected: tokens saved in this session, labelled as an estimate, by plugin and
+day with the saved share of the tool output handled, next to the session's
+measured usage, and no technique named.
 
 ## 5. Disconnect and uninstall
 

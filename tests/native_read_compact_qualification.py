@@ -36,8 +36,9 @@ Exactly one reducer acts on the Read: one ``read_compact`` ledger row, no
 ``trim`` or ``read_guard`` row, charged for the emitted text
 (native_text.reconcile_records), and one dedupe-reads telemetry row
 (docs/hook-telemetry.md) that says a reply was emitted. Compaction is
-opt-in (#316): these cases set ``ORK_METER_READ_COMPACT=on``; by default the
-read guard pages the same Read before it runs, as before. A text file that
+on by default since 2026-12-11 (opt-in from #316 until then); these cases set
+``ORK_METER_READ_COMPACT=on`` explicitly, and with it off the read guard pages
+the same Read before it runs, as before. A text file that
 compaction can't bring under the threshold is paged on its result; the
 guard's note naming the compacted size is not emitted, the ledger row is.
 """
@@ -201,8 +202,8 @@ class NativeReadCompaction(unittest.TestCase):
 
             read = result_text(tool_results(Fixture.requests[1])["native_1"])
             delivered = json.dumps(Fixture.requests[1]["messages"][-2:])
-            # The fixed "Ork Meter compacted this Read" notice reaches the model beside the result.
-            self.assertIn("Ork Meter compacted this Read of", delivered, hook_evidence(result.stdout, Fixture.arrivals))
+            # The fixed compaction notice reaches the model beside the result.
+            self.assertIn("Ork Meter: this Read of", delivered, hook_evidence(result.stdout, Fixture.arrivals))
             rendered = read.split("\n")
             texts = received_only(self, rendered, original)
             # Every shown line is at its own number, SHOWN among them; the elided bodies are markers and slots.
@@ -313,17 +314,17 @@ class NativeReadCompaction(unittest.TestCase):
             self.assertGreater(len(unread_lines(host, target, session_id)), 0, "the record still guards the view")
             self.assertEqual(target.read_text(encoding="utf-8"), original, "the file is unchanged")
 
-    def test_compaction_off_by_default_pages_before_the_read_as_before(self):
+    def test_compaction_switched_off_pages_before_the_read_as_before(self):
         with Host(self, "ork-plugin-compact-off-", "Read", inference=Fixture) as host:
             target = host.work / "module.py"
             original = module_text()
             target.write_text(original, encoding="utf-8")
             result = self.run_session(host, [("Read", {"file_path": str(target)})],
-                                      host.env("reduce"))
+                                      host.env("reduce", ORK_METER_READ_COMPACT="off"))
             delivered = json.dumps(Fixture.requests[1]["messages"][-2:])
             # The guard's updatedInput pages the Read (48 lines, hooks/read-guard.py); the Read result hook
             # ends the page with the marker at line 49 and the fixed "shortened" notice.
-            self.assertIn("Ork Meter shortened this Read of", delivered, hook_evidence(result.stdout, Fixture.arrivals))
+            self.assertIn("Ork Meter: this Read of", delivered, hook_evidence(result.stdout, Fixture.arrivals))
             rendered = result_text(tool_results(Fixture.requests[1])["native_1"]).split("\n")
             total = original.count("\n") + 1
             self.assertEqual(rendered[:48], ["%d\t%s" % (number, line)
@@ -349,7 +350,7 @@ class NativeReadCompaction(unittest.TestCase):
             delivered = json.dumps(Fixture.requests[1]["messages"][-2:])
             # The page is as the guard would page it (300 lines), then the marker at line 301 and the fixed
             # "shortened" notice; the read_guard row is charged for what was emitted.
-            self.assertIn("Ork Meter shortened this Read of", delivered, hook_evidence(result.stdout, Fixture.arrivals))
+            self.assertIn("Ork Meter: this Read of", delivered, hook_evidence(result.stdout, Fixture.arrivals))
             # The host counts the empty line after the final newline too (totalLines 601).
             page = text.split("\n")[:300] + ["\u2026 lines 301\u2013%d not shown; Read with offset=301"
                                               % (text.count("\n") + 1)]

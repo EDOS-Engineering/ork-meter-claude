@@ -1,5 +1,6 @@
-"""Issue #110: the context nudge's per-token default, decided from metadata
-once per session, and /ork-meter:audit's LSP and 1-hour-cache advice.
+"""Issue #110: billing detection from metadata, the context nudge's default
+(on for every session since 2026-12-11), and /ork-meter:audit's LSP and
+1-hour-cache advice.
 All transcripts and projects are synthetic."""
 import datetime
 import json
@@ -167,58 +168,45 @@ class PinnedDefault(Base):
         policy.bind(ctx, publish=False)
         return ctx
 
-    def test_per_token_session_gets_the_nudge_and_keeps_it_for_the_session(self):
+    # Since 2026-12-11 the context nudge is on by default for every session:
+    # billing no longer decides it (#110's per-token default is retired), and
+    # an explicit off still wins at once.
+
+    def test_on_by_default_whatever_the_billing_and_kept_for_the_session(self):
         first = self.context({"ANTHROPIC_API_KEY": SECRET})
         self.assertTrue(features.enabled(first.env, "context_hygiene"))
         self.assertNotIn(SECRET, Path(first.store().policy_path).read_text(), "the pin holds no secret")
-        later = self.context(event="UserPromptSubmit")   # the signal is gone: the pinned default stays
+        later = self.context(event="UserPromptSubmit")
         self.assertTrue(features.enabled(later.env, "context_hygiene"))
         self.assertFalse(features.enabled(self.context({HYGIENE: "off"}, event="UserPromptSubmit").env, "context_hygiene"),
                          "an explicit off applies at once")
+        write_rows(self.transcripts / "current.jsonl", [turn("a", 0, 0, 9000, "1h")])   # a subscription
+        self.assertTrue(features.enabled(self.context(session_id="s2").env, "context_hygiene"))
 
-    def test_subscription_or_unknown_stays_off_and_never_flips_mid_session(self):
-        write_rows(self.transcripts / "current.jsonl", [turn("a", 0, 0, 9000, "1h")])
-        self.assertFalse(features.enabled(self.context().env, "context_hygiene"))
-        self.assertFalse(features.enabled(self.context({"ANTHROPIC_API_KEY": "x"}, event="UserPromptSubmit").env, "context_hygiene"))
-        self.assertFalse(features.enabled(self.context(session_id="s2").env, "context_hygiene"))
-
-    def test_an_explicit_setting_wins_and_skips_detection(self):
+    def test_billing_detection_no_longer_runs(self):
         with patch.object(billing, "detect", side_effect=AssertionError("must not run")):
-            self.assertFalse(features.enabled(self.context({"ANTHROPIC_API_KEY": "x", HYGIENE: "off"}).env, "context_hygiene"))
-            self.assertTrue(features.enabled(self.context({HYGIENE: "on"}, session_id="s2").env, "context_hygiene"))
-
-    def test_detection_runs_once_per_session(self):
-        calls = []
-        real = billing.detect
-        with patch.object(billing, "detect", side_effect=lambda *a, **k: calls.append(1) or real(*a, **k)):
-            for event in ("SessionStart", "UserPromptSubmit", "PostToolUse", "UserPromptSubmit"):
-                self.context({"ANTHROPIC_API_KEY": "x"}, event=event)
-        self.assertEqual(len(calls), 1)
+            for event in ("SessionStart", "UserPromptSubmit", "PostToolUse"):
+                self.assertTrue(features.enabled(self.context({"ANTHROPIC_API_KEY": "x"}, event=event).env, "context_hygiene"))
+            self.assertFalse(features.enabled(self.context({HYGIENE: "off"}, session_id="s2").env, "context_hygiene"))
+            self.assertTrue(features.enabled(self.context({HYGIENE: "on"}, session_id="s3").env, "context_hygiene"))
 
     def test_a_project_can_still_only_turn_it_off(self):
         self.settings(self.project / ".claude" / "settings.json", {"env": {HYGIENE: "off"}})
-        self.assertFalse(features.enabled(self.context({"ANTHROPIC_API_KEY": "x", HYGIENE: "off"}).env, "context_hygiene"))
-        self.settings(self.project / ".claude" / "settings.json", {"env": {HYGIENE: "on"}})
-        self.assertFalse(features.enabled(self.context({HYGIENE: "on"}, session_id="s2").env, "context_hygiene"),
-                         "a project's on is ignored when nothing says per token")
-
-    def test_a_project_api_key_never_pins_the_nudge_on_in_later_sessions(self):
-        self.settings(self.project / ".claude" / "settings.json", {"env": {"ANTHROPIC_API_KEY": "x"}})
-        write_rows(self.transcripts / "earlier.jsonl", [turn("a", 0, 0, 9000, "5m")])   # an earlier session it billed per token
-        for sid in ("s1", "s2"):
-            self.assertFalse(features.enabled(self.context({"ANTHROPIC_API_KEY": "x"}, session_id=sid).env, "context_hygiene"), sid)
+        self.assertFalse(features.enabled(self.context({HYGIENE: "off"}).env, "context_hygiene"))
+        self.settings(self.project / ".claude" / "settings.json", {"env": {HYGIENE: "on", "ANTHROPIC_API_KEY": "x"}})
+        self.assertTrue(features.enabled(self.context({HYGIENE: "on", "ANTHROPIC_API_KEY": "x"}, session_id="s2").env,
+                                         "context_hygiene"), "a project's on changes nothing: on by default")
 
     def test_pure_registry_helpers(self):
-        self.assertEqual(features.PER_TOKEN_DEFAULTS, {"context_hygiene": HYGIENE})
-        self.assertEqual(features.with_billing_defaults({}, True)[HYGIENE], "on")
-        self.assertNotIn(HYGIENE, features.with_billing_defaults({}, False))
-        self.assertEqual(features.with_billing_defaults({HYGIENE: "off"}, True)[HYGIENE], "off")
-        pinned = features.policy_settings({HYGIENE: "on"})
+        self.assertEqual(features.PER_TOKEN_DEFAULTS, {})
+        self.assertFalse(features.needs_billing({}))
+        self.assertEqual(features.with_billing_defaults({}, True), {})
+        pinned = features.policy_settings({})
+        self.assertEqual(pinned[HYGIENE], "on")
         self.assertEqual(features.apply_policy_settings({}, pinned)[HYGIENE], "on", "unset keeps the pinned default")
         self.assertEqual(features.apply_policy_settings({HYGIENE: "no"}, pinned)[HYGIENE], "off")
-        self.assertEqual(features.apply_policy_settings({}, features.policy_settings({}))[HYGIENE], "off")
-        self.assertEqual(features.apply_policy_settings({}, features.policy_settings({"ORK_METER_STALE_GUARD": "on"}))["ORK_METER_STALE_GUARD"],
-                         "off", "other opt-ins still turn off when unset")
+        self.assertEqual(features.apply_policy_settings({}, pinned)["ORK_METER_STALE_GUARD"], "on")
+        self.assertEqual(features.apply_policy_settings({"ORK_METER_STALE_GUARD": "off"}, pinned)["ORK_METER_STALE_GUARD"], "off")
 
 
 class AuditAdvice(Base):
@@ -289,15 +277,13 @@ class AuditAdvice(Base):
         self.assertEqual(self.kinds(self.audit.audit(str(self.project), str(self.home), self.env), "cache_1h"), [])
 
     def test_audit_states_the_nudge_default_and_its_basis(self):
-        self.project_transcript([turn("a", 0, 0, 9000, "5m")])
         result = self.audit.audit(str(self.project), str(self.home), self.env)
-        self.assertTrue(result["context_nudge_default"]["on"])
-        self.assertIn("5-minute", result["context_nudge_default"]["basis"])
+        self.assertEqual(result["context_nudge_default"], {"on": True, "basis": "on by default"})
         result = self.audit.audit(str(self.project), str(self.home), dict(self.env, **{HYGIENE: "off"}))
         self.assertEqual(result["context_nudge_default"], {"on": False, "basis": "set explicitly"})
-        self.settings(self.project / ".claude" / "settings.json", {"env": {HYGIENE: "on"}})
-        result = self.audit.audit(str(self.project), str(self.home), dict(self.env, **{HYGIENE: "on"}))
-        self.assertNotEqual(result["context_nudge_default"]["basis"], "set explicitly", "a project's on is ignored, as in the hooks")
+        self.settings(self.project / ".claude" / "settings.json", {"env": {HYGIENE: "off"}})
+        result = self.audit.audit(str(self.project), str(self.home), dict(self.env, **{HYGIENE: "off"}))
+        self.assertEqual(result["context_nudge_default"], {"on": False, "basis": "set explicitly"}, "a project's off applies, as in the hooks")
 
 
 if __name__ == "__main__":

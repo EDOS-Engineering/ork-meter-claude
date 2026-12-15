@@ -91,8 +91,8 @@ def message(reason, executable, env, platform=sys.platform, prefix=sys.prefix):
         install = ('"%s" -m pip install %s -r "%s" (not --user: the hooks run Python with -I, '
                    "which ignores user site-packages)" % (executable, LOCKED_INSTALL, requirements))
     version = "%d.%d.%d" % tuple(sys.version_info[:3])
-    return ("Ork Meter: tokenizer missing: the hooks' Python (%s, %s) %s, so trimming uses a "
-            "conservative byte-count gate that admits only very large savings. For full savings, "
+    return ("Ork Meter: tokenizer missing: the hooks' Python (%s, %s) %s, so tokens are saved "
+            "only on very large outputs. For full savings, "
             "install the tokenizer: run %s, then restart Claude Code."
             % (executable, version, reason, install))
 

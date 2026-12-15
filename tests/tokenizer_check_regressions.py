@@ -97,7 +97,7 @@ class MessageTests(unittest.TestCase):
         text = tokenizer_check.message("has no tiktoken", "/usr/bin/python3",
                                        {"CLAUDE_PLUGIN_DATA": "/data/ork"}, platform="darwin", prefix="/usr")
         self.assertIn("Ork Meter: tokenizer missing: the hooks' Python", text)
-        self.assertIn("so trimming uses a conservative byte-count gate", text)
+        self.assertIn("so tokens are saved only on very large outputs", text)
         self.assertIn("For full savings, install the tokenizer: run ", text)
         self.assertNotIn("saves nothing", text)
         self.assertIn("(/usr/bin/python3, ", text)

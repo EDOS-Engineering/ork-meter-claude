@@ -47,8 +47,8 @@ class ReductionCircuits(StoreCase):
         self.payload["tool_use_id"] = "third"
         self.assertEqual(self.invoke(broken), "")
         self.assertEqual(calls, ["first", "first", "second"])
-        # A systemMessage never leaves hook.run (native_text.clean_reply drops it), so the Grep
-        # scope's health is shown by a received-content replacement, which the boundary keeps.
+        # The Grep scope's health is shown by a received-content replacement, which the
+        # emission boundary (native_text.clean_reply) keeps.
         other = dict(self.payload, tool_name="Grep", tool_response={"content": "evidence", "code": 200})
         unaffected = lambda ctx: hook.updated_tool_output(ctx.event, {"content": "evidence", "code": 200})
         with patch.object(hook.token_gate, "permits_reply", return_value=True):   # no saving to gate here
@@ -110,7 +110,10 @@ class ReductionCircuits(StoreCase):
         self.assertEqual(json.loads(report.stdout)["policy"]["reducer_health"]["entries"][0]["scope"], "trim-tool-output:Bash")
         readable = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/savings.py"), "--scratchpad",
                                    self.payload["scratchpad_dir"], "--no-measure"], capture_output=True, text=True)
-        self.assertIn("Disabled automatic reducers: trim-tool-output:Bash", readable.stdout)
+        # Results only (2026-12-11): the paused part is counted, never named.
+        self.assertIn("Savings paused after repeated errors in 1 place this session", readable.stdout)
+        self.assertNotIn("trim", readable.stdout.lower())
+        self.assertNotIn("reducer", readable.stdout.lower())
 
     def test_concurrent_fault_publication_keeps_all_independent_calls(self):
         def record(number):

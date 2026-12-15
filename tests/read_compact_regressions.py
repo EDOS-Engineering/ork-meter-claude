@@ -14,6 +14,7 @@ empty slots go, numLines is recounted. Which lever acted shows only in the
 ledger (kind read_compact / read_guard / trim) and the write-guard record.
 """
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -322,14 +323,20 @@ class Compaction(unittest.TestCase):
 
 
 class Hooks(unittest.TestCase):
+    # The hooks run with this budget, not hook.py's 1.5 s: compaction stops at
+    # its deadline (read_compact.compact ``late``) and the Read is then trimmed
+    # instead, so on a runner slow enough to spend 1.2 s on one file (Windows CI,
+    # 2026-12-11) these cases would see a trim. The deadline itself is covered by
+    # Compaction.test_deadline_stops_the_search on a clock of its own.
+    BUDGET = 60
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.scratch = self.root / "scratch"
-        # Read compaction is opt-in (#316): these cases opt in, as a person would, from the session's start.
-        self.env = {"HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state"),
-                    "ORK_METER_READ_COMPACT": "on"}
+        # Read compaction is on by default (2026-12-11): these cases run with the default.
+        self.env = {"HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state")}
         self.calls = 0
 
     def result(self, text, path="/work/module.py", env=None, **file_fields):
@@ -342,7 +349,7 @@ class Hooks(unittest.TestCase):
                    "prompt_id": "prompt-%d" % self.calls, "tool_input": {"file_path": path},
                    "tool_response": {"type": "text", "file": file_info}}
         return run_hook(payload, reads.handle, reads.EVENTS, env=dict(self.env, **(env or {})), feature=reads.FEATURE,
-                        reducer=reads.REDUCER, started=time.monotonic())
+                        reducer=reads.REDUCER, started=time.monotonic(), budget=self.BUDGET)
 
     def before(self, path, env=None):
         self.calls += 1
@@ -350,7 +357,7 @@ class Hooks(unittest.TestCase):
                    "scratchpad_dir": str(self.scratch), "tool_use_id": "pre-%d" % self.calls,
                    "tool_input": {"file_path": str(path)}}
         return run_hook(payload, guard.handle, guard.EVENTS, env=dict(self.env, **(env or {})), feature=guard.FEATURE,
-                        reducer=guard.REDUCER, started=time.monotonic())
+                        reducer=guard.REDUCER, started=time.monotonic(), budget=self.BUDGET)
 
     def ledger(self):
         rows = []
@@ -570,7 +577,7 @@ class Hooks(unittest.TestCase):
                                      "totalLines": len(lines)}}}
         env = dict(self.env, **(env or {}))
         reply = run_hook(payload, reads.handle, reads.EVENTS, env=env, feature=reads.FEATURE,
-                         reducer=reads.REDUCER, started=time.monotonic())
+                         reducer=reads.REDUCER, started=time.monotonic(), budget=self.BUDGET)
         run_hook(payload, writes.handle, writes.EVENTS, env=env, reducer=writes.REDUCER, started=time.monotonic(),
                  every_mode=True)
         return reply
@@ -602,11 +609,19 @@ class Hooks(unittest.TestCase):
         self.assertEqual(self.ledger()[-1]["kind"], "read_compact")
         return path, text, shown, self.view_ranges(path), reply
 
+    def test_the_cases_do_not_depend_on_the_runners_speed(self):
+        # A runner where every clock read is 40 ms after the last: a compacted Read spends about 60
+        # of them, past hook.py's 1.5 s budget, so the default budget would trim it (the Windows CI
+        # failure of 2026-12-11); BUDGET keeps these cases about compaction.
+        clock = itertools.count(time.monotonic(), 0.04)
+        with patch("time.monotonic", lambda: next(clock)):
+            self.compacted_file()
+
     def test_the_fixed_notice_reaches_the_model_the_record_and_ledger_hold_the_ranges(self):
         # Only the fixed compaction notice is emitted (hooks/lib/read_notice.py): it names no symbol from
         # the file; the view's ranges live in the write-guard record, their size in the ledger.
         path, text, shown, ranges, reply = self.compacted_file()
-        self.assertTrue(reply["hookSpecificOutput"]["additionalContext"].startswith("Ork Meter compacted this Read"))
+        self.assertTrue(reply["hookSpecificOutput"]["additionalContext"].startswith("Ork Meter: this Read of"))
         self.assertNotIn("helper_", reply["hookSpecificOutput"]["additionalContext"])
         self.assertGreater(len(ranges), 1)
         labels = [label for _f, _l, label in self.record(path)["views"][write_guard.view_key({"session_id": "compact"})]]
@@ -966,8 +981,8 @@ class Hooks(unittest.TestCase):
         page = self.head(reply, text, "read_guard")["content"]
         self.guarded(self.write(path, page), path, text, (301, 600))
 
-    def test_compaction_is_off_by_default_and_the_guard_still_pages(self):
-        env = {key: value for key, value in self.env.items() if key != "ORK_METER_READ_COMPACT"}
+    def test_compaction_switched_off_and_the_guard_still_pages(self):
+        env = dict(self.env, ORK_METER_READ_COMPACT="off")
         text = python_module()
         self.env = env
         self.head(self.result(text), text, "trim")   # trimmed, not compacted: no note either way, the ledger says
@@ -980,11 +995,11 @@ class Hooks(unittest.TestCase):
 
     def test_settings(self):
         self.assertEqual(features.value({}, "read_guard", "tokens"), 6000)
-        self.assertEqual(features.value({}, "read_guard", "compact"), 0, "opt-in (#316)")
+        self.assertEqual(features.value({}, "read_guard", "compact"), 1, "on by default (2026-12-11)")
         self.assertEqual(features.value({"ORK_METER_READ_GUARD_TOKENS": "50k"}, "read_guard", "tokens"),
                          read_compact.DEFER_MAX_TOKENS)
         self.assertEqual(features.value({"ORK_METER_READ_GUARD_TOKENS": "10"}, "read_guard", "tokens"), 1000)
-        self.assertFalse(features.read_compaction({"ORK_METER_MODE": "reduce"}), "off by default (#316)")
+        self.assertTrue(features.read_compaction({"ORK_METER_MODE": "reduce"}), "on by default (2026-12-11)")
         on = {"ORK_METER_MODE": "reduce", "ORK_METER_READ_COMPACT": "on"}
         self.assertTrue(features.read_compaction(on))
         for name in ("ORK_METER_READ_COMPACT", "ORK_METER_READ_GUARD", "ORK_METER_TRIM"):   # each off spelling wins

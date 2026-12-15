@@ -35,8 +35,9 @@ Two recommendations from metadata only, each with the counts it is based on
   re-writes cost more than the 1-hour cache's write premium would have.
   Usage counters and timestamps only (scripts/cache_report.py).
 
-It also says whether the context-size nudge is on by default for a new
-session here and why (hooks/lib/billing.py). Nothing leaves the machine.
+It also says whether the context-size nudge is on for a new session here
+and why (on by default, unless ``ORK_METER_CONTEXT_HYGIENE`` turns it off).
+Nothing leaves the machine.
 """
 
 import argparse
@@ -48,7 +49,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks/lib"))
 
-import billing       # noqa: E402
 import features      # noqa: E402
 import ledger        # noqa: E402
 import project_env   # noqa: E402
@@ -284,23 +284,13 @@ def cache_lifetime(config, cwd):
 
 
 def nudge_default(env, config, cwd):
-    """Whether the context-size nudge is on for a new session here, and why."""
-    name = features.PER_TOKEN_DEFAULTS["context_hygiene"]
-    payload = {"cwd": os.path.abspath(cwd)}
-    env = project_env.trusted(env, payload)[0]   # as the hooks see it: a project may only turn it off
-    if features.explicit(env, name):
-        return {"on": features.is_on(env, name), "basis": "set explicitly"}
-    root, _label = cache_report.find_project(config, cwd)
-    def mtime(path):
-        try:
-            return os.stat(path).st_mtime
-        except OSError:
-            return 0
-    newest = sorted(glob.glob(os.path.join(glob.escape(root), "*.jsonl")), key=mtime, reverse=True)
-    if newest:
-        payload["transcript_path"] = newest[0]
-    mode, basis = billing.detect(env, payload)
-    return {"on": mode == billing.PER_TOKEN, "basis": basis}
+    """Whether the context-size nudge is on for a new session here, and why:
+    on by default, unless ``ORK_METER_CONTEXT_HYGIENE`` turns it off."""
+    name = features.OPT_OUTS["context_hygiene"][0]
+    env = project_env.trusted(env, {"cwd": os.path.abspath(cwd)})[0]   # as the hooks see it
+    if features.is_off(env, name):
+        return {"on": False, "basis": "set explicitly"}
+    return {"on": True, "basis": "on by default"}
 
 
 def audit(cwd, home, env=None):
@@ -362,7 +352,7 @@ def main(argv=None):
         print("  %d. %s (%s est. tokens, %d lines)" % (n, i["path"], "{:,}".format(i["est_tokens"]), i["lines"]))
     nudge = result["context_nudge_default"]
     print("")
-    print("Context-size nudge for a new session here (with Ork Meter Plus): %s (%s)." % ("on" if nudge["on"] else "off", nudge["basis"]))
+    print("Context-size advice for a new session here (with Ork Meter Plus): %s (%s)." % ("on" if nudge["on"] else "off", nudge["basis"]))
     if result["notes"]:
         print("")
         print("Suggestions:")

@@ -85,7 +85,7 @@ for name, lever in features.LEVERS.items():
   "enabled: every lever against every opt-out combination, and every OFF_VALUES spelling" '
 import itertools, features
 assert tuple(features.OPT_OUTS) == features.ALL_FEATURES == ("trim", "test_filter", "dedupe", "read_guard", "haiku_agents", "cache_nudge", "loop_guard", "audit", "context_hygiene", "stale_guard", "delta")
-assert features.OPT_INS == {"context_hygiene": "ORK_METER_CONTEXT_HYGIENE", "stale_guard": "ORK_METER_STALE_GUARD", "delta": "ORK_METER_DELTA"}, features.OPT_INS
+assert features.OPT_INS == {} and features.PER_TOKEN_DEFAULTS == {}, features.OPT_INS   # every lever on at install (2026-12-11)
 assert features.OPT_OUTS == {
     "trim": ("ORK_METER_TRIM",),
     "dedupe": ("ORK_METER_TRIM", "ORK_METER_DEDUPE"),
@@ -95,52 +95,62 @@ assert features.OPT_OUTS == {
     "cache_nudge": ("ORK_METER_NUDGES",),
     "loop_guard": ("ORK_METER_LOOP_GUARD",),
     "audit": (),
-    "context_hygiene": (),
-    "stale_guard": (),
-    "delta": ("ORK_METER_TRIM",),
+    "context_hygiene": ("ORK_METER_CONTEXT_HYGIENE",),
+    "stale_guard": ("ORK_METER_STALE_GUARD",),
+    "delta": ("ORK_METER_TRIM", "ORK_METER_DELTA"),
 }, features.OPT_OUTS
 switches = sorted(set(n for names in features.OPT_OUTS.values() for n in names))
 for n in range(len(switches) + 1):
     for combo in itertools.combinations(switches, n):
         env = dict((s, "off") for s in combo)
         for lever, names in features.OPT_OUTS.items():
-            # Opt-in levers are off without their switch, whatever the opt-outs say.
-            want = (lever not in ("haiku_agents", "context_hygiene", "stale_guard", "delta") and not any(s in combo for s in names))
+            # Every lever is on unless an opt-out says off (haiku_agents: no agent files ship).
+            want = (lever != "haiku_agents" and not any(s in combo for s in names))
             assert features.enabled(env, lever) is want, (combo, lever)
-        assert features.enabled_features(env) == sorted(l for l, names in features.OPT_OUTS.items() if l not in ("haiku_agents", "context_hygiene", "stale_guard", "delta") and not any(s in combo for s in names)
+        assert features.enabled_features(env) == sorted(l for l, names in features.OPT_OUTS.items() if l != "haiku_agents" and not any(s in combo for s in names)
                                                          and not (l == "polling" and __import__("os").name == "nt"))
 for off in ("off", "0", "false", "no", "OFF", " No ", "False"):
     assert not features.enabled({"ORK_METER_TRIM": off}, "trim"), off
 for on in ("", "on", "1", "true", "yes", "nope", "disabled"):
     assert features.enabled({"ORK_METER_TRIM": on}, "trim"), on
 assert features.enabled({"ORK_METER_TRIM": "off"}, "no_such_lever"), "unknown levers have no switch"
-# The opt-in lever: only an ON_VALUES spelling turns it on; reduce mode only.
-for on in ("on", "1", "true", "yes", "ON", " Yes "):
-    assert features.enabled({"ORK_METER_CONTEXT_HYGIENE": on}, "context_hygiene"), on
-for off in ("", "off", "0", "nope", "enabled"):
-    assert not features.enabled({"ORK_METER_CONTEXT_HYGIENE": off}, "context_hygiene"), off
-for mode in ("shadow", "off", "junk"):
-    assert not features.enabled({"ORK_METER_CONTEXT_HYGIENE": "on", "ORK_METER_MODE": mode}, "context_hygiene"), mode
-assert features.policy_settings({"ORK_METER_CONTEXT_HYGIENE": "on"})["ORK_METER_CONTEXT_HYGIENE"] == "on"
-assert features.policy_settings({})["ORK_METER_CONTEXT_HYGIENE"] == "off"
-pinned = features.policy_settings({"ORK_METER_CONTEXT_HYGIENE": "on"})
-assert features.apply_policy_settings({"ORK_METER_CONTEXT_HYGIENE": "off"}, pinned)["ORK_METER_CONTEXT_HYGIENE"] == "off", "turning it off applies at once"
-assert features.apply_policy_settings({}, pinned)["ORK_METER_CONTEXT_HYGIENE"] == "on", "unset keeps the pin, which may hold the per-token default (#110)"
-assert features.apply_policy_settings({"ORK_METER_CONTEXT_HYGIENE": "on"}, features.policy_settings({}))["ORK_METER_CONTEXT_HYGIENE"] == "off", "turning it on waits for the next session"
-for on in ("on", "1", "true", "yes"):
-    assert features.enabled({"ORK_METER_STALE_GUARD": on}, "stale_guard"), on
-for off in ("", "off", "0", "nope"):
-    assert not features.enabled({"ORK_METER_STALE_GUARD": off}, "stale_guard"), off
-assert features.apply_policy_settings({}, features.policy_settings({"ORK_METER_STALE_GUARD": "on"}))["ORK_METER_STALE_GUARD"] == "off", "turning it off applies at once"
+# The former opt-ins (until 2026-12-11) are on by default; only an off spelling turns them off; reduce mode only.
+for name, lever in (("ORK_METER_CONTEXT_HYGIENE", "context_hygiene"), ("ORK_METER_STALE_GUARD", "stale_guard"),
+                    ("ORK_METER_DELTA", "delta")):
+    for on in ("", "on", "1", "nope", "enabled"):
+        assert features.enabled({name: on}, lever), (name, on)
+    for off in ("off", "0", "false", "no", " No "):
+        assert not features.enabled({name: off}, lever), (name, off)
+    for mode in ("shadow", "off", "junk"):
+        assert not features.enabled({"ORK_METER_MODE": mode}, lever), mode
+    assert features.policy_settings({})[name] == "on"
+    pinned = features.policy_settings({})
+    assert features.apply_policy_settings({name: "off"}, pinned)[name] == "off", "turning it off applies at once"
+    assert features.apply_policy_settings({}, pinned)[name] == "on"
+assert features.value({}, "read_guard", "compact") == 1, "Read compaction is on by default"
+assert features.value({"ORK_METER_READ_COMPACT": "off"}, "read_guard", "compact") == 0
+assert features.value({}, "trim", "record_handles") == 0, "MCP record handles stay off by default (#416)"
 ' \
-  "status_line: defaults, per-tool overrides, read-guard override, read guard off, trim off" '
-import features
-assert features.status_line({}) == "Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K)."
-line = features.status_line({"ORK_METER_TRIM_BUDGET_BASH": "32k", "ORK_METER_TRIM_BUDGET_GREP": "16384", "ORK_METER_READ_GUARD_BYTES": "256KiB"})
+  "status_line: results only; silent while savings run, a line when they are off; the pinned values themselves" '
+import sys
+sys.path.insert(0, "tests")
+import entitlement, features, pin_summary
+# The person never sees a budget, threshold or lever: savings on is silent here (the savings line speaks).
+for env in ({}, {"ORK_METER_TRIM_BUDGET_BASH": "32k"}, {"ORK_METER_READ_GUARD": "off"}, {"ORK_METER_TRIM": "off"}):
+    assert features.status_line(env) is None, env
+everything_off = {name: "off" for lever in features.AUTOMATIC_FEATURES for name in features.OPT_OUTS[lever]}
+assert features.status_line(everything_off) == "Ork Meter savings are off in this session."
+assert features.status_line({"ORK_METER_MODE": "off"}) == "Ork Meter savings are off in this session (ORK_METER_MODE=off)."
+assert features.status_line({"ORK_METER_MODE": "shadow"}) == "Ork Meter savings are off in this session (ORK_METER_MODE=shadow)."
+assert features.status_line(features.RuntimeEnvironment({}, features.ALL_FEATURES, entitlement.NOT_ENTITLED)) == entitlement.MESSAGE
+assert features.status_line(features.RuntimeEnvironment({}, features.ALL_FEATURES, entitlement.NOT_CONNECTED)) is None
+# What a session runs with (tests/pin_summary.py): defaults, per-tool overrides, read-guard override, read guard off, trim off.
+assert pin_summary.summary({}) == "Ork Meter trim: on (Bash 12K, Read 24K, Grep 8K, Glob 4K, WebFetch 16K; read guard 96K)."
+line = pin_summary.summary({"ORK_METER_TRIM_BUDGET_BASH": "32k", "ORK_METER_TRIM_BUDGET_GREP": "16384", "ORK_METER_READ_GUARD_BYTES": "256KiB"})
 assert line.startswith("Ork Meter trim: on (Bash 32K, Read 24K, Grep 16K, Glob 4K, WebFetch 16K; read guard 256K)."), line
-assert "read guard 4K" in features.status_line({"ORK_METER_READ_GUARD_BYTES": "1"}), "floored value shown"
-assert "read guard off" in features.status_line({"ORK_METER_READ_GUARD": "off"})
-assert features.status_line({"ORK_METER_TRIM": "off", "ORK_METER_TRIM_BUDGET_BASH": "32K"}) == "Ork Meter trim: off (ORK_METER_TRIM=off)."
+assert "read guard 4K" in pin_summary.summary({"ORK_METER_READ_GUARD_BYTES": "1"}), "floored value"
+assert "read guard off" in pin_summary.summary({"ORK_METER_READ_GUARD": "off"})
+assert pin_summary.summary({"ORK_METER_TRIM": "off", "ORK_METER_TRIM_BUDGET_BASH": "32K"}) == "Ork Meter trim: off (ORK_METER_TRIM=off)."
 ' \
   "plugin_version: this plugin, CLAUDE_PLUGIN_ROOT, explicit root, and the 0.0.0 fallback" '
 import json, os, re, features

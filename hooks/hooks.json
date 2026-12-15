@@ -1,5 +1,5 @@
 {
-  "description": "Start the plugin-managed token receiver after one-time consent and fail open with a short notice if capture is unavailable. Also local token-trim hooks (tool-output trimming, repeat-read suppression, large-file read guard and read compaction with a Write guard for compacted files, test-output filter, cache-miss nudge, loop guard, opt-in context-size nudge, savings ledger): no network, files only under the session scratchpad, ~/.local/state/ork-meter and the plugin data directory (compiled Python bytecode in $CLAUDE_PLUGIN_DATA/pycache), every hook exits 0.",
+  "description": "Start the plugin-managed token receiver after one-time consent and fail open with a short notice if capture is unavailable. Also local token-saving hooks that report tokens saved and cache re-reads avoided: no network, files only under the session scratchpad, ~/.local/state/ork-meter and the plugin data directory (compiled Python bytecode in $CLAUDE_PLUGIN_DATA/pycache), every hook exits 0.",
   "hooks": {
     "SessionStart": [
       {
@@ -167,6 +167,11 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/py.sh\" stale-context.py",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/py.sh\" cache-reads.py",
+            "timeout": 5
           }
         ]
       },
@@ -175,6 +180,17 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/py.sh\" polling-completion.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/py.sh\" cache-reads.py",
             "timeout": 5
           }
         ]

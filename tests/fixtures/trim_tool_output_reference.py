@@ -210,13 +210,13 @@ def bash_delta(ctx, name, response, stdout, stderr, original, budget, full_path)
     diff, info = rendered
     lines = stdout.count("\n") + 1
     if not diff:
-        body = ("Ork Meter delta: stdout is identical to the earlier run of this same command in this conversation "
+        body = ("Ork Meter: stdout is identical to the earlier run of this same command in this conversation "
                 "(%d lines, sha256 %s); see that earlier result." % (lines, meta["sha256"][:8]))
     else:
-        body = ("Ork Meter delta: this command already ran earlier in this conversation. Its stdout now (%d lines) is the "
+        body = ("Ork Meter: this command already ran earlier in this conversation. Its stdout now (%d lines) is the "
                 "earlier run's stdout with this unified diff applied (%d hunks, +%d/-%d lines; unchanged lines omitted):\n%s"
                 % (lines, info["hunks"], info["added"], info["removed"], diff))
-    new_stdout = body + "\n" + note(full_path(), original) + "; set ORK_METER_DELTA=off to always get full output."
+    new_stdout = body + "\n" + note(full_path(), original)
     before = trimmer.nbytes(stdout) + trimmer.nbytes(stderr)
     after = trimmer.nbytes(new_stdout) + trimmer.nbytes(stderr)
     if after >= before:

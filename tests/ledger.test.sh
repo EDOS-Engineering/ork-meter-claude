@@ -227,26 +227,34 @@ export AGREE="$tmp/agree.py"
 cat > "$AGREE" <<'EOF'
 import json, os, re
 def table(text):
-    """{label: [count, before, after, avoided, est]} for the table lines, and the total line."""
+    """{day: [tokens saved, saved %, cache re-reads]} for the plugin/day lines, and the total line."""
     lines = text.splitlines()
-    start = lines.index(next(l for l in lines if l.startswith("kind "))) + 2
+    start = lines.index(next(l for l in lines if l.startswith("plugin "))) + 2
     out = {}
     for line in lines[start:]:
-        m = re.match(r"^(\S+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)$", line)
+        m = re.match(r"^(?:Claude Code\s+(\S+)|(total))\s+([\d,]+)\s+(\d+%|-)\s+([\d,]+)$", line)
         if not m:
             break
-        out[m.group(1)] = [int(g.replace(",", "")) for g in m.groups()[1:]]
+        out[m.group(1) or m.group(2)] = [int(m.group(3).replace(",", "")), m.group(4), int(m.group(5).replace(",", ""))]
     return out
+def share(avoided, before):
+    return "%d%%" % round(100.0 * avoided / before) if before > 0 else "-"
 def agree(text, o):
+    """The text's days and total equal --json's by_day and totals; no ledger kind is named."""
     rows = table(text)
     t = o["estimated"]["totals"]
-    assert rows.pop("total") == [t["interventions"], t["bytes_before"], t["bytes_after"], t["bytes_avoided"], t["est_tokens_avoided"]], (text, t)
-    b = o["estimated"]["by_kind"]
-    want = {k: [v["count"], v["bytes_before"], v["bytes_after"], v["bytes_avoided"], v["est_tokens_avoided"]]
-            for k, v in b.items() if v["counts_as"] == "intervention"}
+    days = o["by_day"]
+    cache = sum(d["est_cache_read_tokens_avoided"] for d in days)
+    assert rows.pop("total") == [t["est_tokens_avoided"], share(t["bytes_avoided"], t["bytes_before"]), cache], (text, t)
+    want = {d["day"]: [d["est_tokens_avoided"], share(d["bytes_avoided"], d["bytes_before"]), d["est_cache_read_tokens_avoided"]]
+            for d in days}
     assert rows == want, (rows, want)
-    assert t["interventions"] == sum(v[0] for v in want.values())
-    assert t["events"] == sum(v["count"] for v in b.values() if v["counts_as"] == "event")
+    assert sum(d["est_tokens_avoided"] for d in days) == t["est_tokens_avoided"]
+    assert o["plugin"] == "Claude Code"
+    shown = text.lower()
+    for kind in o["estimated"]["by_kind"]:
+        for name in {kind, kind.replace("_", " ")}:
+            assert name.lower() not in shown, (name, text)
     return t
 EOF
 text=$(python3 scripts/savings.py --scratchpad "$mixed" --no-measure); json=$(python3 scripts/savings.py --scratchpad "$mixed" --no-measure --json)
@@ -256,12 +264,11 @@ exec(open(os.environ["AGREE"]).read())
 text, o = os.environ["TEXT"], json.loads(os.environ["JSON"])
 t = agree(text, o)
 assert (t["interventions"], t["events"]) == (6, 7), t
-assert "Haiku agents: %d runs" % o["haiku_agent_runs"] in text and o["haiku_agent_runs"] == 2
-assert "Cache nudges: %d shown, %d followed" % (o["cache_nudges"], o["cache_nudges_accepted"]) in text
-assert "Loop guard: 2 warnings, 1 stops." in text
+assert o["haiku_agent_runs"] == 2 and (o["cache_nudges"], o["cache_nudges_accepted"]) == (1, 1), o
+assert "Estimated value: $1.14 in cache rewrites avoided" in text, text
 assert text.rstrip().endswith(o["heuristic"]) and "estimated" in o["estimated"]["note"]
 print("agree")'); status=$?
-assert "one session: the text table and total equal --json by_kind and totals (6 interventions, 7 events)" 'out == "agree"'
+assert "one session: the text days and total equal --json by_day and totals, no kind named (6 interventions, 7 events)" 'out == "agree"'
 
 allroot="$tmp/allroot"; mkdir -p "$allroot/-p/a" "$allroot/-p/b"
 cp -R "$mixed" "$allroot/-p/a/scratchpad"; cp -R "$mixed" "$allroot/-p/b/scratchpad"
@@ -273,7 +280,44 @@ exec(open(os.environ["AGREE"]).read())
 t = agree(os.environ["TEXT"], json.loads(os.environ["JSON"]))
 assert (t["interventions"], t["events"]) == (12, 14), t
 print("agree")'); status=$?
-assert "--all: the text table and total equal --json by_kind and totals (12 interventions, 14 events)" 'out == "agree"'
+assert "--all: the text days and total equal --json by_day and totals, no kind named (12 interventions, 14 events)" 'out == "agree"'
+
+# Results only (CTO rule, 2026-12-11): a ledger with a line of every kind, rendered as text
+# for one session and for --all, names no kind and no kind's label; --json keeps the kinds.
+every="$tmp/every/-p/s/scratchpad"
+python3 -I - "$every" <<'EOF'
+import json, sys
+sys.path.insert(0, "hooks/lib")
+import cache_reads, ledger, session
+store = session.Store.for_payload({"scratchpad_dir": sys.argv[1]})
+session.write_json(store.session_path, {"session_id": "sid-every", "transcript_path": None})
+with open(store.ledger_path, "a") as fh:
+    for n, kind in enumerate(ledger.KINDS):
+        fh.write(json.dumps({"kind": kind, "ts": "2026-12-1%dT10:00:00Z" % (n % 2), "session_id": "sid-every",
+                             "bytes_before": 4000, "bytes_after": 1000, "est_tokens_avoided": 750,
+                             "est_cache_write_usd_avoided": 0.5}) + "\n")
+session.write_json(cache_reads.state_path(store), {"v": cache_reads.VERSION, "mark": 0,
+                                                   "days": {"2026-12-10": {"trim": 1200}, "2026-12-11": {"dedupe": 300}}})
+EOF
+out=$(EVERY="$every" python3 -I -c '
+import json, os, subprocess, sys
+sys.path.insert(0, "hooks/lib")
+import ledger
+run = lambda *a: subprocess.run([sys.executable, "-I", "-B", "scripts/savings.py", "--no-measure", *a],
+                                capture_output=True, text=True, check=True).stdout
+d = os.environ["EVERY"]
+names = set()
+for kind, k in ledger.KINDS.items():
+    names |= {kind, kind.replace("_", " "), k.label}
+for text in (run("--scratchpad", d), run("--all", "--scratchpad", d)):
+    shown = [n for n in sorted(names) if n.lower() in text.lower()]
+    assert not shown, (shown, text)
+    assert "Cache re-reads avoided: 1,500" in text and "2026-12-10" in text and "2026-12-11" in text, text
+o = json.loads(run("--scratchpad", d, "--json"))
+assert set(o["estimated"]["by_kind"]) == set(ledger.KINDS), o["estimated"]["by_kind"]
+assert [d["day"] for d in o["by_day"]] == ["2026-12-10", "2026-12-11"], o["by_day"]
+print("clean")'); status=$?
+assert "savings text names no ledger kind or label, for every kind; --json keeps them" 'out == "clean"'
 
 # session-summary.py writes the same summary savings.py renders.
 sed -e "s#__SCRATCH__#$mixed#g" -e "s#__TRANSCRIPT__#$TRANSCRIPT#g" tests/fixtures/sessionend.json | bash hooks/py.sh session-summary.py >/dev/null

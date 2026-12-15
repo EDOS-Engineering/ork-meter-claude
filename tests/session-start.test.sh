@@ -75,6 +75,10 @@ case "${TEST_RUNTIME_STATE:-}" in
   mismatch) printf '%s\n' '{"systemMessage":"Ork Meter: this computer is connected to https://orkmeter.com but is configured for https://ome.example-customer.com. Nothing is being sent. Run /ork-meter:disconnect, then /ork-meter:connect to connect to https://ome.example-customer.com."}' ;;
   unusable) printf '%s\n' '{"systemMessage":"Ork Meter: the configured destination is not an exact https origin, or could not be read, so nothing is being sent. Ask your administrator to check ORK_METER_PLUGIN_ORIGIN."}' ;;
   lapsed) printf '%s\n' '{"systemMessage":"Ork Meter: there is no current deployment attestation for https://ome.example-customer.com, so nothing is being sent. It is fetched again automatically; if this stays, ask your administrator whether that deployment is still in service."}' ;;
+  unavailable) printf '%s\n' '{"systemMessage":"Ork Meter: usage capture needs attention. Observed token totals are off: the local tracker file could not be read or written."}' ;;
+  parked) printf '%s\n' '{"systemMessage":"Ork Meter: usage capture needs attention. Observed token totals stopped after Ork Meter refused this computer.'"'"'s credential."}' ;;
+  held) printf '%s\n' '{"systemMessage":"Ork Meter: usage capture needs attention. Ork Meter is rejecting every observed token event; delivery is paused."}' ;;
+  stale) printf '%s\n' '{"systemMessage":"Ork Meter: usage capture needs attention. This Claude Code session is not sending usage to the current Ork Meter receiver. Restart Claude Code."}' ;;
   expiring) printf '%s\n' '{"systemMessage":"Ork Meter: this connection expires in 3 days."}' ;;
 esac
 exit 0
@@ -98,10 +102,10 @@ expect "the setting could not be determined and none was in force: nothing is sa
 start_with_origin TEST_PY_FAILS=1
 expect "the setting could not be determined and one was in force: the runtime is told so, not told there is none" "$args" "--if-installed session-start --configured-origin unreadable"
 rm -f "$origin_data/configured-origin"
-for state in mismatch unusable lapsed; do
+for state in mismatch unusable lapsed unavailable parked held stale; do
   start_with_origin TEST_RUNTIME_STATE="$state" TEST_CONFIGURED_ORIGIN=https://ome.example-customer.com
   case "$output" in
-    '{"systemMessage":"Ork Meter: '*'othing is being sent'*'"}') echo "  ok   $state: the runtime's line is shown" ;;
+    '{"systemMessage":"Ork Meter: '*'othing is being sent'*'"}' | '{"systemMessage":"Ork Meter: usage capture needs attention. '*'"}') echo "  ok   $state: the runtime's line is shown" ;;
     *) echo "  FAIL $state: the runtime's line is not shown: '${output:0:160}'"; fails=$((fails + 1)) ;;
   esac
   if command -v node >/dev/null 2>&1; then
@@ -110,6 +114,24 @@ for state in mismatch unusable lapsed; do
 done
 start_with_origin TEST_RUNTIME_STATE=expiring
 expect "every other runtime notice is still not printed" "$output" ""
+
+# A session still running a version from before the update (the savings
+# sweep, hooks/lib/savings_publish.py, leaves "pending <version>"): asked once
+# to reload or restart, /reload-plugins first, then the file says it was shown.
+restart='{"systemMessage":"Ork Meter 0.5.12 is installed, but a Claude Code session opened before the update still runs the earlier version. Run /reload-plugins in your open Claude Code sessions, or restart them, to finish the update."}'
+printf 'pending 0.5.12\n' > "$origin_data/savings-update-notice"
+start_with_origin
+expect "an older version still running: asked once to reload or restart" "$output" "$restart"
+expect "and it is marked shown" "$(cat "$origin_data/savings-update-notice")" "shown 0.5.12"
+start_with_origin
+expect "not asked twice for one version" "$output" ""
+printf 'pending 0.5.12\n' > "$origin_data/savings-update-notice"
+start_with_origin TEST_RUNTIME_STATE=mismatch TEST_CONFIGURED_ORIGIN=https://ome.example-customer.com
+expect "a runtime warning goes first; the restart waits" "$(cat "$origin_data/savings-update-notice")" "pending 0.5.12"
+printf 'pending 0.5.12"}\n' > "$origin_data/savings-update-notice"
+start_with_origin
+expect "a malformed note is not shown" "$output" ""
+rm -f "$origin_data/savings-update-notice"
 
 rm "$fixture/scripts/runtime.sh"
 output=$(bash "$fixture/hooks/session-start.sh" < /dev/null)

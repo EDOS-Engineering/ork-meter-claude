@@ -202,14 +202,15 @@ class PartialReads(StoreCase):
         self.assert_recovers(env, self.shown(seen), {"file_path": str(self.file), "allow_large": True})
 
     def test_guard_limit_is_marked_and_a_re_read_gets_the_rest(self):
-        env = {"ORK_METER_READ_GUARD_BYTES": "4096", "ORK_METER_READ_GUARD_LINES": "300"}
+        # Compaction off (on by default since 2026-12-11), so the guard pages instead.
+        env = {"ORK_METER_READ_GUARD_BYTES": "4096", "ORK_METER_READ_GUARD_LINES": "300", "ORK_METER_READ_COMPACT": "off"}
         sent, reply, seen = self.read(env)
         self.assertIn(sent.get("limit"), (300, 48))   # paged before it ran (48: the Python outline page)
         self.assert_cut(reply, seen)
         self.assert_recovers(env, self.shown(seen))
 
     def test_compaction_keeps_real_numbers_and_a_re_read_gets_the_rest(self):
-        env = {"ORK_METER_READ_COMPACT": "on"}
+        env = {}   # compaction on by default (2026-12-11)
         sent, reply, seen = self.read(env)
         self.assertNotIn("limit", sent)
         self.assert_cut(reply, seen)

@@ -60,8 +60,8 @@ run_module "$mods/echo.py" '{"hook_event_name":"PreToolUse"}'
 # clean_reply drops the top-level remaining_ok; the one inside updatedInput says the budget held.
 assert "matching event: the handler's reply is printed as one JSON line, cleaned (no top-level extras)" 'o == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": {"remaining_ok": True}}} and "\n" not in out'
 run_module "$mods/context.py" '{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":{"stdout":"x","stderr":""},"session_id":"s","scratchpad_dir":"'"$tmp/ctx"'"}'
-silent "additionalContext and systemMessage only: clean_reply leaves nothing, so nothing is printed"
-assert "the dropped reply still leaves a telemetry row (hook_telemetry.Invocation, decision skipped)" '[r for r in map(__import__("json").loads, open("'"$tmp/ctx"'/ork-meter/hook-invocations.jsonl")) if r["hook"] == "context.py" and r["phase"] == "finished"][-1]["decision"] == "skipped"'
+assert "additionalContext and systemMessage: clean_reply keeps the person's systemMessage alone" 'o == {"systemMessage": "hello"}'
+assert "the reply leaves a telemetry row (hook_telemetry.Invocation, decision applied)" '[r for r in map(__import__("json").loads, open("'"$tmp/ctx"'/ork-meter/hook-invocations.jsonl")) if r["hook"] == "context.py" and r["phase"] == "finished"][-1]["decision"] == "applied"'
 run_module "$mods/echo.py" '{"hook_event_name":"PostToolUse"}'
 silent "wrong event: prints nothing"
 run_module "$mods/echo.py" '{"hook_event_name":["PreToolUse"]}'
@@ -73,8 +73,8 @@ silent "malformed stdin: prints nothing, exit 0"
 run_module "$mods/echo.py" ''
 silent "empty stdin: prints nothing, exit 0"
 run_module "$mods/gated.py" '{"hook_event_name":"PostToolUseFailure"}'
-# clean_reply keeps "continue" and drops systemMessage and stopReason.
-assert "feature on: reply printed as the stop alone (systemMessage/stopReason stripped by clean_reply)" 'o == {"continue": False}'
+# clean_reply keeps "continue" and the systemMessage, and drops stopReason (Claude would read it).
+assert "feature on: reply printed as the stop and the person's message (stopReason stripped by clean_reply)" 'o == {"continue": False, "systemMessage": "on"}'
 run_module "$mods/gated.py" '{"hook_event_name":"PostToolUseFailure"}' ORK_METER_LOOP_GUARD=off
 silent "feature off (ORK_METER_LOOP_GUARD=off): prints nothing"
 run_module "$mods/gated.py" '{"hook_event_name":"PostToolUseFailure"}' ORK_METER_LOOP_GUARD=0
@@ -117,8 +117,9 @@ same(hook.system_message(None, stop="why"), {"continue": False, "stopReason": "w
 same(hook.system_message(None), {})
 # What hook.run prints of them: native_text.clean_reply, applied before every emission.
 from native_text import clean_reply
-assert clean_reply({}, hook.system_message("hello")) is None
-assert clean_reply({}, hook.system_message("hello", stop="why")) == {"continue": False}
+assert clean_reply({}, hook.system_message("hello")) == {"systemMessage": "hello"}
+assert clean_reply({}, hook.system_message("hello", stop="why")) == {"systemMessage": "hello", "continue": False}
+assert clean_reply({}, hook.system_message(None, stop="why")) == {"continue": False}
 assert clean_reply({}, hook.additional_context("PostToolUseFailure", "again")) is None
 assert clean_reply({}, hook.denied("PreToolUse", "why")) == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
 assert clean_reply({"tool_response": {"stdout": "a\nb", "stderr": ""}}, hook.updated_tool_output("PostToolUse", {"stdout": "a\nnote", "stderr": "", "truncatedByTokenCap": True}, "n")) \
@@ -163,13 +164,13 @@ with patch.object(hook.time, "monotonic", side_effect=[100.0, 100.05, 101.0]):
 '
 
 # The real hooks still launch by name through py.sh, as hooks.json names them.
-# Its status line is a systemMessage, which clean_reply drops: the run shows only in the telemetry row.
+# Savings on and the savings line off (tests/lib.sh): nothing to say, and the run shows in the telemetry row.
 run_raw trim-session.py '{"hook_event_name":"SessionStart","source":"startup","session_id":"s","scratchpad_dir":"'"$SCRATCH"'"}'
-assert "py.sh trim-session.py: runs through the runtime (status line stripped; a finished telemetry row names it)" 'out == "" and [r for r in map(__import__("json").loads, open("'"$SCRATCH"'/ork-meter/hook-invocations.jsonl")) if r["hook"] == "trim-session.py" and r["event"] == "SessionStart"][-1]["phase"] == "finished"'
+assert "py.sh trim-session.py: runs through the runtime (nothing to say; a finished telemetry row names it)" 'out == "" and [r for r in map(__import__("json").loads, open("'"$SCRATCH"'/ork-meter/hook-invocations.jsonl")) if r["hook"] == "trim-session.py" and r["event"] == "SessionStart"][-1]["phase"] == "finished"'
 reset_fixture_policy
 run_raw loop-guard.py '{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"x"},"session_id":"s","scratchpad_dir":"'"$SCRATCH"'"}' ORK_METER_LOOP_WARN=1 ORK_METER_LOOP_STOP=1
-# Of the composed reply (systemMessage, hookSpecificOutput with additionalContext, continue, stopReason) only the stop survives clean_reply; the ledger says why.
-assert "py.sh loop-guard.py: composed reply reduced to the stop alone; the loop_stop row is recorded" 'o == {"continue": False} and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["kind"] == "loop_stop"'
+# Of the composed reply (warning, then the stop's systemMessage, continue) the stop and its message reach the person; the ledger says why.
+assert "py.sh loop-guard.py: the stop and the person's message; the loop_stop row is recorded" 'sorted(o) == ["continue", "systemMessage"] and o["continue"] is False and o["systemMessage"].startswith("Ork Meter stopped this turn: ") and __import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1])["kind"] == "loop_stop"'
 run_raw nope.py '{"hook_event_name":"SessionStart"}'
 silent "py.sh with an unknown script: prints nothing, exit 0"
 

@@ -4,7 +4,7 @@ Claude Code merges the ``env`` block of a project's ``.claude/settings.json``
 (and ``.claude/settings.local.json``, which a repository can ship too) into
 the hook process environment. A hook can't tell from that environment where
 a value came from, so an untrusted repository could otherwise turn a lever on,
-for example ``ORK_METER_DELTA=on`` or ``ORK_METER_RECORD_HANDLES=1``.
+for example ``ORK_METER_MODE=shadow`` or ``ORK_METER_RECORD_HANDLES=1``.
 
 ``trusted(env, payload)`` reads those two files directly (``env`` blocks
 only, at most ``MAX_BYTES`` each, cached per process). They are read in
@@ -25,8 +25,8 @@ turns something off or makes it stricter (``honoured``):
 * ``ORK_METER_MODE``: only a value that reads as ``off`` (``reduce`` and
   ``shadow`` are ignored);
 * an opt-out (``ORK_METER_TRIM`` and the others): only an off spelling;
-* an opt-in (``ORK_METER_DELTA`` and the others): anything but an on
-  spelling;
+* an opt-in (none today: every lever is on by default since 2026-12-11):
+  anything but an on spelling;
 * a ``switch`` tunable (``ORK_METER_RECORD_HANDLES``), which may default
   on: only an off spelling;
 * a tunable that takes off spellings as unset (``ORK_METER_LOOP_STOP``):
@@ -540,13 +540,16 @@ def project_files(env, payload=None):
 
 
 def notice(ignored):
-    """One line for the person naming each ignored setting and its file, or
-    None. The project's value itself is not echoed."""
+    """One line for the person saying how many settings were ignored in
+    which file, or None. Results only (CTO rule, 2026-12-11): a setting's
+    name names a lever or a budget, so neither it nor the project's value
+    is echoed; the file is named so the person can look."""
     if not ignored:
         return None
     files = {}
     for name, _raw, path in ignored:
-        files.setdefault(path, []).append(name)
-    parts = ["%s in %s" % (", ".join(names), path) for path, names in files.items()]
-    return ("Ork Meter: ignored %s: a project's settings can only turn levers off. "
-            "To turn one on, set it in your user settings (~/.claude/settings.json) instead." % "; ".join(parts))
+        files.setdefault(path, set()).add(name)
+    parts = ["%d setting%s in %s" % (len(names), "" if len(names) == 1 else "s", path)
+             for path, names in files.items()]
+    return ("Ork Meter ignored %s: a project's settings can only turn savings off. "
+            "To change one, set it in your user settings (~/.claude/settings.json) instead." % "; ".join(parts))

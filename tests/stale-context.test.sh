@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for hooks/stale-context.py (issue #101): opt-in, Plus-gated, held only
+# Tests for hooks/stale-context.py (issue #101): on by default (2026-12-11), Plus-gated, held only
 # when the cache expired and the context is large, once per idle episode,
 # dismissable, and logged for measurement. All transcripts are synthetic.
 set -uo pipefail
@@ -35,13 +35,16 @@ prompt() { # <transcript> [VAR=value ...]
 }
 ON=ORK_METER_STALE_GUARD=on
 T="$tmp/transcript.jsonl"
-# The hold's reason is dropped by hook.run's emission boundary (native_text.clean_reply keeps `decision` only).
-HELD='o == {"decision": "block"} and "PRIVATE" not in out'
+# The hold says why in a systemMessage for the person (a block's `reason` does not pass
+# hook.run's emission boundary, native_text.clean_reply); it never echoes the prompt.
+HELD='sorted(o) == ["decision", "systemMessage"] and o["decision"] == "block" and o["systemMessage"].startswith("Ork Meter held this prompt: the conversation'"'"'s prompt cache expired (last reply ") and "/clear and restate the task" in o["systemMessage"] and "PRIVATE" not in out'
 
+SID="stale-session-default"
 transcript "$T" 260000 120 1h
 prompt "$T"
-silent "off by default: no hold without ORK_METER_STALE_GUARD"
+assert "on by default: held without ORK_METER_STALE_GUARD" "$HELD"
 
+SID="stale-session-1"
 reset_fixture_policy
 transcript "$T" 260000 30 1h
 prompt "$T" "$ON"
@@ -53,7 +56,8 @@ silent "on, cache expired but context below 100000 tokens: no hold"
 
 transcript "$T" 260000 120 1h
 prompt "$T" "$ON"
-assert "on, 1-hour cache expired 2 hours ago at 260000 tokens: held (the reason text is not emitted)" "$HELD"
+assert "on, 1-hour cache expired 2 hours ago at 260000 tokens: held, and the person is told why" "$HELD"
+assert "the reason names the idle time and the tokens it would re-send" '"(last reply 2 hours ago), so it would re-send about 260,000 tokens at the cache-write rate." in o["systemMessage"]'
 
 prompt "$T" "$ON"
 silent "resubmitted in the same idle episode: let through"
@@ -63,8 +67,8 @@ silent "and again: still let through"
 python3 - "$SCRATCH/ork-meter/savings.jsonl" "$XDG_STATE_HOME/ork-meter/stale-guard/$SID.json" <<'EOF' && echo "  ok   ledger: one stale_guard and one stale_guard_continued with sizes; state holds no content" || { echo "  FAIL ledger/state"; fails=$((fails + 1)); }
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-held = [r for r in rows if r["kind"] == "stale_guard"]
-cont = [r for r in rows if r["kind"] == "stale_guard_continued"]
+held = [r for r in rows if r["kind"] == "stale_guard" and r["session_id"] == "stale-session-1"]
+cont = [r for r in rows if r["kind"] == "stale_guard_continued" and r["session_id"] == "stale-session-1"]
 assert len(held) == 1 and len(cont) == 1, rows
 assert held[0]["context_tokens"] == 260000 and 119 <= held[0]["idle_minutes"] <= 121, held
 assert all(r["bytes_before"] == r["bytes_after"] == r["est_tokens_avoided"] == 0 for r in held + cont)
@@ -98,7 +102,7 @@ SID="stale-session-5"
 reset_fixture_policy
 transcript "$T" 260000 4000 1h
 prompt "$T" "$ON"
-assert "idle for days is reported in days" "$HELD"
+assert "idle for days is reported in days" "$HELD"' and "(last reply 2 days ago)" in o["systemMessage"]'
 
 SID="stale-session-6"
 reset_fixture_policy
@@ -151,9 +155,9 @@ assert "the marker only counts at the start; an interactive cli prompt is held, 
 SID="stale-session-10"
 reset_fixture_policy
 transcript "$T" 260000 120 1h
-# A nudge is a systemMessage, not kept at emission: it shows as its context_nudge ledger row only.
+# A nudge is a systemMessage the person sees; its context_nudge ledger row records it.
 nudged() { # <name> <context tokens>
-  assert "$1" 'out == "" and (lambda r: r["kind"] == "context_nudge" and r["context_tokens"] == '"$2"')(__import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1]))'
+  assert "$1" 'o["systemMessage"].startswith("Ork Meter: this conversation now re-sends about ") and (lambda r: r["kind"] == "context_nudge" and r["context_tokens"] == '"$2"')(__import__("json").loads([l for l in open("'"$SCRATCH"'/ork-meter/savings.jsonl") if l.strip()][-1]))'
 }
 nudge() { run_raw context-nudge.py '{"hook_event_name":"UserPromptSubmit","session_id":"'"$SID"'","prompt":"PRIVATE_PROMPT_CANARY","transcript_path":"'"$T"'","scratchpad_dir":"'"$SCRATCH"'"}' "$@"; }
 nudge "$ON" ORK_METER_CONTEXT_HYGIENE=on
@@ -162,7 +166,7 @@ nudge "$ON" ORK_METER_CONTEXT_HYGIENE=on CLAUDE_CODE_ENTRYPOINT=sdk-cli
 nudged "both on, non-interactive: the guard won't hold, so the context nudge speaks" 260000
 SID="stale-session-11"
 reset_fixture_policy
-nudge ORK_METER_CONTEXT_HYGIENE=on
+nudge ORK_METER_STALE_GUARD=off ORK_METER_CONTEXT_HYGIENE=on
 nudged "guard off: the context nudge still speaks" 260000
 SID="stale-session-12"
 reset_fixture_policy
@@ -188,8 +192,9 @@ printf 'not json\n{"type":"assistant","timestamp":"yesterday","message":{"usage"
 prompt "$tmp/garbled.jsonl" "$ON"
 silent "unreadable timestamp: no hold, never a guess"
 
-# Early exit (#189): with the lever off in the hook's environment, hooks/lib/run.py
-# ends before it imports the hook library; on, the hook runs.
+# Early exit (#189): with the lever explicitly off in the hook's environment,
+# hooks/lib/run.py ends before it imports the hook library; unset (on by
+# default) or on, the hook runs.
 if python3 -I -B - <<'EOF'
 import importlib.util, os, subprocess, sys
 root = os.getcwd()
@@ -198,14 +203,21 @@ import features, run
 spec = importlib.util.spec_from_file_location("stale_context", os.path.join(root, "hooks", "stale-context.py"))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-assert run.OFF_UNLESS_ON == {"stale-context": features.OPT_INS[module.FEATURE]}, run.OFF_UNLESS_ON
-# An opt-in that can default on (per token, #110) is never certainly off from the environment alone.
-assert not set(run.OFF_UNLESS_ON.values()) & set(getattr(features, "PER_TOKEN_DEFAULTS", {}).values())
-assert run.ON_VALUES == features.ON_VALUES
+# run.py's early-exit tables agree with features: no opt-ins since 2026-12-11.
+assert run.OFF_UNLESS_ON == {k: v for k, v in run.OFF_UNLESS_ON.items() if v in features.OPT_INS.values()}
+assert features.OPT_INS == {} and run.OFF_UNLESS_ON == {}, (features.OPT_INS, run.OFF_UNLESS_ON)
+(name,) = features.OPT_OUTS[module.FEATURE]
+assert run.OFF_WHEN_OFF["stale-context"] == name, run.OFF_WHEN_OFF
+assert (run.ON_VALUES, run.OFF_VALUES) == (features.ON_VALUES, features.OFF_VALUES)
+for value in ("off", "OFF", " 0 ", "false", "no"):
+    assert run.skips("stale-context", {name: value}), value
+for value in (None, "", "on", "maybe", '["off"]'):
+    assert not run.skips("stale-context", {} if value is None else {name: value}), value
+# certainly_off, kept for a future opt-in: anything but an on spelling.
 for value in (None, "", "off", "0", "maybe", '["on"]'):
-    assert run.certainly_off("ORK_METER_STALE_GUARD", {} if value is None else {"ORK_METER_STALE_GUARD": value}), value
+    assert run.certainly_off("ORK_METER_X", {} if value is None else {"ORK_METER_X": value}), value
 for value in ("on", "ON", " 1 ", "true", "yes"):
-    assert not run.certainly_off("ORK_METER_STALE_GUARD", {"ORK_METER_STALE_GUARD": value}), value
+    assert not run.certainly_off("ORK_METER_X", {"ORK_METER_X": value}), value
 
 # main(): a fresh interpreter each, so sys.modules shows whether the hook library loaded.
 probe = """import io, sys
@@ -223,8 +235,9 @@ def started(script, value=None):
     return subprocess.run([sys.executable, "-I", "-B", "-c", probe, os.path.join(root, "hooks", "lib"),
                            os.path.join(root, "hooks", script)],
                           env=child, capture_output=True, text=True, check=True).stdout.split()
-assert started("stale-context.py") == ["False", "True"], "off: no hook library, payload consumed"
-assert started("stale-context.py", "off")[0] == "False"
+assert started("stale-context.py", "off") == ["False", "True"], "off: no hook library, payload consumed"
+assert started("stale-context.py", "no")[0] == "False"
+assert started("stale-context.py")[0] == "True", "unset: on by default, the hook runs"
 assert started("stale-context.py", "on")[0] == "True", "on: the hook runs"
 assert started("context-nudge.py")[0] == "True", "other hooks are unaffected"
 for value in ("off", "", "reduce-ish"):   # mode reads off: no automatic lever runs
@@ -232,21 +245,21 @@ for value in ("off", "", "reduce-ish"):   # mode reads off: no automatic lever r
     assert run.skips("stale-context", child), value
 assert not run.skips("stale-context", dict(os.environ, ORK_METER_STALE_GUARD="on", ORK_METER_MODE="shadow"))
 EOF
-then echo "  ok   early exit: lever off skips the hook library; on runs it"; else echo "  FAIL early exit"; fails=$((fails + 1)); fi
+then echo "  ok   early exit: lever off skips the hook library; unset or on runs it"; else echo "  FAIL early exit"; fails=$((fails + 1)); fi
 
-# End to end through py.sh: off, nothing runs at all; on, the hook binds the
-# session (its pin appears) and holds.
+# End to end through py.sh: off, nothing runs at all; unset (on by default),
+# the hook binds the session (its pin appears) and holds.
 SID="stale-session-early"
 rm -rf "$SCRATCH/ork-meter"
 transcript "$T" 260000 120 1h
-prompt "$T"
+prompt "$T" ORK_METER_STALE_GUARD=off
 if [ "$status" -eq 0 ] && [ -z "$out" ] && [ ! -e "$SCRATCH/ork-meter" ]; then
   echo "  ok   py.sh, lever off: the hook never started (no session store)"
 else
   echo "  FAIL py.sh, lever off: $status $out"; fails=$((fails + 1))
 fi
-prompt "$T" "$ON"
-assert "py.sh, lever on: the hook runs and holds" "$HELD"
+prompt "$T"
+assert "py.sh, lever unset: the hook runs and holds" "$HELD"
 if [ -f "$SCRATCH/ork-meter/session-policy.json" ]; then
   echo "  ok   py.sh, lever on: the session was bound (its pin was written)"
 else

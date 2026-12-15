@@ -22,13 +22,13 @@ set -- $expected
 n=$1; avoided=$2; tokens=$3
 
 out=$(bash hooks/py.sh --script scripts/savings.py --scratchpad "$SCRATCH"); status=$?
-assert "savings via py.sh --script: table total matches the ledger (interventions, bytes avoided, est. tokens)" \
-  "'total' in out and '$n' in out.split('total')[1].split()[0] and '{:,}'.format($avoided) in out and '{:,}'.format($tokens) in out"
+assert "savings via py.sh --script: the total line matches the ledger's estimated tokens" \
+  "out.split('\\ntotal')[1].split()[0] == '{:,}'.format($tokens) and 'output): {:,}'.format($tokens) in out"
 assert "savings: heuristic sentence present verbatim" '"Estimated with a 4-bytes-per-token heuristic from avoided tool-output bytes. Not measured by the model'"'"'s tokenizer and not a billing figure." in out'
 assert "savings: measured column from the transcript" '"Measured from transcript (partial measurement): 2 assistant messages; input 15, cache read 3,000, cache creation 200, output 75 tokens (prompt tokens = 3,215)." in out'
 assert "savings: no ratio of the estimate to the measurement (#96)" '"measured prompt tokens:" not in out and "/ measured" not in out'
-assert "savings: haiku agent and cache nudge lines" '"Haiku agents: 1 runs (ork-meter:explore)" in out and "Cache nudges: 1 shown, 0 followed" in out'
-assert "savings: prints no percentage" '"%" not in out'
+assert "savings: results only, split by plugin and day; no technique or kind named (2026-12-11)" '"Claude Code " in out and not any(w in out.lower() for w in ("trim", "dedup", "test_filter", "test filter", "read_guard", "read guard", "compact", "delta", "haiku", "nudge", "loop", "reducer", "kind"))'
+assert "savings: the only percentage is the saved share of handled output, explained" '"of the tool output handled" in out and "Saved % is the share" in out and out.count("%") == len(__import__("re").findall(r"\d+%|saved %|Saved %", out))'
 
 out=$(python3 scripts/savings.py --scratchpad "$SCRATCH" --json); status=$?
 assert "savings --json: totals and labels" "o['estimated']['totals']['est_tokens_avoided'] == $tokens and o['measured']['status'] == 'partial' and 'heuristic' in o"
@@ -59,7 +59,7 @@ open(sys.argv[2], "w").write("".join(json.dumps(r) + "\n" for r in rows + byte))
 EOF
 out=$(python3 scripts/savings.py --scratchpad "$dup" --no-measure); status=$?
 assert "savings: a repeated tool call is reported as a duplicate and left out of the total (#98)" \
-  "'Duplicate rows: ' in out and 'left out of the table and totals' in out and '{:,}'.format($avoided) in out and '$n' in out.split('total')[1].split()[0]"
+  "'Duplicate rows: ' in out and 'left out of the table and totals' in out and out.split('\\ntotal')[1].split()[0] == '{:,}'.format($tokens)"
 out=$(python3 scripts/savings.py --scratchpad "$dup" --no-measure --json); status=$?
 assert "savings --json: duplicate_call_rows reported, totals unchanged (#98)" \
   "o['estimated']['totals']['duplicate_call_rows'] > 0 and o['estimated']['totals']['est_tokens_avoided'] == $tokens"
@@ -78,7 +78,7 @@ fbroot="$tmp/fbtmp"; mkdir -p "$fbroot"
 printf '%s' "$fb_payload" | TMPDIR="$fbroot" bash hooks/py.sh trim-tool-output.py >/dev/null
 [ -f "$fbroot/claude-ork-meter-$(id -u)/sess-fb/ork-meter/savings.jsonl" ] && echo "  ok   fallback: ledger under <tmp>/claude-ork-meter-<uid>/<sid>/ork-meter" || { echo "  FAIL fallback ledger missing"; fails=$((fails + 1)); }
 out=$(TMPDIR="$fbroot" CLAUDE_CODE_TMPDIR="$root2" python3 scripts/savings.py --session sess-fb --no-measure); status=$?
-assert "savings --session: fallback session found (was invisible before)" '"Ork Meter savings, this session (sess-fb)" in out and "trim " in out'
+assert "savings --session: fallback session found (was invisible before)" '"Ork Meter savings, this session (sess-fb)" in out and "Claude Code " in out'
 out=$(TMPDIR="$fbroot" CLAUDE_CODE_TMPDIR="$root2" python3 scripts/savings.py --all --no-measure --json); status=$?
 assert "savings --all: fallback session counted with the scratchpad sessions" 'o["sessions"] >= 2 and o["estimated"]["by_kind"]["trim"]["count"] >= 1'
 

@@ -64,7 +64,7 @@ class NetAccounting(unittest.TestCase):
             command = [sys.executable, "-I", "-B", str(ROOT / "scripts/savings.py"), "--scratchpad", directory, "--no-measure"]
             result = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("gross bytes avoided", result.stdout)
+            self.assertIn("Estimated tokens saved (gross, before recovered output): 225", result.stdout)
             self.assertIn("-600 bytes", result.stdout)
             session.write_json(store.accounting_gap_path("missing"), {"event": "recovery"})
             result = subprocess.run(command + ["--json"], capture_output=True, text=True)

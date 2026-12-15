@@ -194,6 +194,26 @@ first_run_connect() {
 json_message() { # <text without quotes or backslashes>
   printf '{"systemMessage":"%s"}\n' "$1"
 }
+# A Claude Code session opened before this version was installed still runs
+# the earlier one: Claude Code keeps a plugin's hooks until /reload-plugins
+# or the next launch. The savings sweep (hooks/lib/savings_publish.py) saw it
+# record and left "pending <version>" in $data/savings-update-notice. Prints
+# the line asking to reload or restart, once per version: the file then says
+# "shown <version>". /reload-plugins is enough: the plugin ships hooks, skills
+# and agents, no monitor (which only a restart switches), and this session's
+# start moved the runtime to the new version (scripts/runtime.sh
+# session-start) with the receiver at the same address, so open sessions keep
+# sending usage to it.
+restart_notice() {
+  local file state version
+  case "${CLAUDE_PLUGIN_DATA:-}" in /* | [A-Za-z]:[\\/]*) ;; *) return 0 ;; esac
+  file="$CLAUDE_PLUGIN_DATA/savings-update-notice"
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  read -r state version _ < "$file" || return 0
+  [ "$state" = pending ] && [[ "$version" =~ ^[0-9][0-9A-Za-z.+-]{0,39}$ ]] || return 0
+  (umask 077 && printf 'shown %s\n' "$version" > "$file") 2>/dev/null || return 0
+  printf '%s\n' "Ork Meter $version is installed, but a Claude Code session opened before the update still runs the earlier version. Run /reload-plugins in your open Claude Code sessions, or restart them, to finish the update."
+}
 
 # Start silently; retain the failure warning, without routine startup notices.
 # The runtime's own lines are not shown, but its not-connected one tells
@@ -212,14 +232,15 @@ elif [ -e "${CLAUDE_PLUGIN_DATA:-}/configured-origin" ]; then
 fi
 status=0
 notice=$(bash "$root/scripts/runtime.sh" --if-installed session-start ${origin_args[@]+"${origin_args[@]}"} 2>/dev/null) || status=$?
-# One runtime line is shown: the one that says nothing is being sent because
-# of where this computer is configured to connect, or because its Ork Meter
-# Enterprise deployment is not currently attested. The person has to know.
+# Forward actionable origin and usage-capture warnings, while routine startup
+# notices stay silent. The runtime checks capture through its local receiver;
+# this hook does not contact the platform or print telemetry endpoint values.
 conflict=
 case "$notice" in
   '{"systemMessage":"Ork Meter: this computer is connected to '* | \
   '{"systemMessage":"Ork Meter: the configured destination '* | \
-  '{"systemMessage":"Ork Meter: there is no current deployment attestation '*)
+  '{"systemMessage":"Ork Meter: there is no current deployment attestation '* | \
+  '{"systemMessage":"Ork Meter: usage capture needs attention. '*)
     conflict=${notice%%$'\n'*} ;;
 esac
 connected=0
@@ -241,5 +262,7 @@ if [ -n "$conflict" ]; then
   exit 0
 fi
 line=$(first_run_connect "$connected" "${origin_args[1]:-}" 2>/dev/null) || line=
+restart=$(restart_notice 2>/dev/null) || restart=
+if [ -n "$line" ] && [ -n "$restart" ]; then line="$line $restart"; else line="$line$restart"; fi
 [ -z "$line" ] || json_message "$line"
 exit 0

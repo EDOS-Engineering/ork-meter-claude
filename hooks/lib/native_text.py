@@ -5,12 +5,29 @@ whitespace-only minification) survive a replacement, with one exception: a
 Read result may carry Ork Meter's fixed elision markers and one fixed notice
 (hooks/lib/read_notice.py), so a Read that leaves lines out says so, and a
 Read delta its diff headers and removed lines.
+
+The one piece of plugin prose that passes is ``systemMessage``: Claude Code
+shows it to the person and never adds it to the model's context, so it costs
+no tokens. It is how the person sees what Ork Meter saved (the savings line at
+session start, hooks/lib/savings_line.py) and the nudges. It passes as plain
+text only (``person_text``): a string, terminal escape sequences and control
+characters removed (newlines kept), at most ``SYSTEM_MESSAGE_MAX`` characters.
 """
 from bisect import bisect_left
 import re
+import unicodedata
 
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 CAPPED = re.compile(r'(?:…|â€¦) \[\+\d+ chars\]$')
+# The longest message a hook builds is a few hundred characters; a project
+# notice names settings files, whose paths can be long.
+SYSTEM_MESSAGE_MAX = 2000
+# CSI sequences (colours, cursor moves), OSC sequences (titles, links) and
+# the two-character escapes, so no part of one is left as text.
+ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]')
+# Control and format characters (bidirectional overrides, zero-width marks),
+# unpaired surrogates and the Unicode line and paragraph separators.
+UNPRINTABLE = ("Cc", "Cf", "Cs", "Zl", "Zp")
 
 
 DIFF_OLD = re.compile(r'^--- .* \(earlier Read, sha256 [0-9a-f]{8}\)$')
@@ -162,11 +179,34 @@ def read_notice_allowed(payload, note):
     return read_notice.allowed(note, path)
 
 
+def person_text(value):
+    """``value`` as a ``systemMessage`` for the person: plain text without
+    escape sequences or control characters (tabs become spaces, newlines
+    stay), at most ``SYSTEM_MESSAGE_MAX`` characters (a longer one ends in
+    "…"). None when ``value`` is not a string or nothing printable is left."""
+    if not isinstance(value, str):
+        return None
+    text = ESCAPE.sub('', value).replace('\t', ' ').replace('\r\n', '\n')
+    text = ''.join(c for c in text if c == '\n' or unicodedata.category(c) not in UNPRINTABLE).strip()
+    if len(text) > SYSTEM_MESSAGE_MAX:
+        text = text[:SYSTEM_MESSAGE_MAX - 1].rstrip() + '…'
+    return text or None
+
+
 def clean_reply(payload, reply):
+    """The reply as Claude Code may receive it: the tool result or input it
+    replaces (``source_output``), ``continue``, ``suppressOutput``,
+    ``decision`` and a permission decision, the fixed Read notice, and the
+    person's ``systemMessage`` (``person_text``). Anything else a handler
+    built (``stopReason``, a decision's ``reason``, a permission decision's
+    reason, other ``additionalContext``) is dropped: Claude would read it."""
     if not isinstance(reply, dict):
         return None
     clean = {key: value for key, value in reply.items()
              if key in {'hookSpecificOutput', 'continue', 'suppressOutput', 'decision'}}
+    message = person_text(reply.get('systemMessage'))
+    if message is not None:
+        clean['systemMessage'] = message
     specific = clean.get('hookSpecificOutput')
     if isinstance(specific, dict):
         note = specific.get('additionalContext')

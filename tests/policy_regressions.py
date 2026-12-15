@@ -234,22 +234,23 @@ class SessionPolicy(unittest.TestCase):
         self.assertEqual(Path(first.store().policy_path).read_bytes(), before)
 
     def test_concurrent_production_processes_use_one_atomic_winner(self):
-        # The status line that used to name each process's budget is gone:
-        # native_text.clean_reply drops systemMessage, so trim-session prints
-        # nothing on a plain startup. The one winner is read from the pin, and
+        # The person's lines name no budget, and with savings on and the
+        # savings line off (it would count the sessions a startup publishes
+        # from the system temp directories) trim-session prints nothing on a
+        # plain startup. The one winner is read from the pin, and
         # that every process ran its handler on it from the telemetry rows
         # (hook_telemetry.Invocation, one start and one finish per run).
         payload = dict(self.payload, hook_event_name="SessionStart", source="startup")
         candidates = (16, 20, 24, 28, 32, 36)
         def run(value):
-            env = dict(os.environ, **self.env, ORK_METER_TRIM_BUDGET_BASH=str(value * 1024))
+            env = dict(os.environ, **self.env, ORK_METER_TRIM_BUDGET_BASH=str(value * 1024), ORK_METER_SAVINGS_LINE="off")
             started = time.monotonic()
             result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "hooks/lib/run.py"),
                                      str(ROOT / "hooks/trim-session.py")], input=json.dumps(payload),
                                     capture_output=True, text=True, env=env, timeout=8)
             elapsed = time.monotonic() - started
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "", "clean_reply keeps no systemMessage: %r" % result.stdout)
+            self.assertEqual(result.stdout, "", "nothing to say at a plain startup: %r" % result.stdout)
             return elapsed
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             elapsed = list(pool.map(run, candidates))

@@ -31,9 +31,14 @@ never writes to stdout itself. hooks/lib/run.py loads the module and calls
   ``EMIT_LIMIT_FROM_LAUNCH`` after hooks/py.sh started, when it passed a
   plausible launch time (``launch_age``), else ``EMIT_LIMIT`` after run.py
   started;
+* cache re-reads: a tool event first credits the session's pending prompt
+  (``PROOF_EVENTS``, hooks/lib/cache_reads.py), before any gate;
 * savings: after rows are committed the session's cumulative per-kind
   totals are published for the runtime to upload, at most once a minute
-  (``Context.publish_savings``, hooks/lib/savings_publish.py);
+  (``Context.publish_savings``, hooks/lib/savings_publish.py); last, at most
+  every few minutes, the sessions on disk whose savings grew are published
+  whatever version recorded them (``_sweep_savings``), so a session still
+  running hooks from before an update is not left local;
 * emission: the reply must pass ``circuit.validate_reply`` and the offline
   token gate; the builders below are the only place reply JSON is spelled
   out. Ledger rows from ``ctx.record`` are staged and committed only after
@@ -141,7 +146,8 @@ class Context:
         (``ledger.trimmed``, ``ledger.loop``, ...), to this session's ledger,
         with time/session/tool-call identity. Production invocations stage rows until
         emission; direct Context users retain immediate-write behavior."""
-        row = ledger.stamp(row, self.payload.get("session_id"), self.payload.get("tool_use_id"))
+        row = ledger.stamp(row, self.payload.get("session_id"), self.payload.get("tool_use_id"),
+                           self.payload.get("agent_id"))
         if self.policy_sha256:
             row["policy_sha256"] = self.policy_sha256
         if self.reducer_health_sha256:
@@ -259,6 +265,8 @@ def run(events, handler, feature=None, budget=DEFAULT_BUDGET, reducer=None, want
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict) or payload.get("hook_event_name") not in events:
             return
+        if payload["hook_event_name"] in PROOF_EVENTS:
+            _credit_cache_reads(env, payload)
         from hook_telemetry import Invocation
         telemetry = Invocation(hook_name or reducer or handler.__module__, payload, started)
         if wanted is not None and not wanted(env):
@@ -340,6 +348,42 @@ def run(events, handler, feature=None, budget=DEFAULT_BUDGET, reducer=None, want
             _invalidate_delta_bases(reducer, payload)
         if telemetry is not None:
             telemetry.finish()
+        _sweep_savings(started, budget)
+
+
+# The most of a hook's budget the savings sweep may take, after the reply.
+SWEEP_SECONDS = 0.25
+
+
+def _sweep_savings(started, budget):
+    """Publish the sessions on disk whose savings grew, whatever version
+    recorded them (``savings_publish.sweep_if_due``: at most every few
+    minutes, once a SessionStart has swept), after the reply and inside what
+    is left of the budget. Fail-open; never raises."""
+    try:
+        left = budget - (time.monotonic() - started)
+        if left <= 2 * SWEEP_SECONDS:
+            return
+        import savings_publish
+        savings_publish.sweep_if_due(os.environ, time.monotonic() + SWEEP_SECONDS)
+    except Exception:
+        pass
+
+
+# Tool events: each proves a model call in the current turn, so a pending
+# prompt's cache re-reads are credited (hooks/lib/cache_reads.py). Stop and
+# the next prompt do the same in hooks/cache-reads.py.
+PROOF_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch")
+
+
+def _credit_cache_reads(env, payload):
+    """Accounting before any gate, whatever the lever settings: a stat when
+    no prompt is pending. Never raises."""
+    try:
+        import cache_reads
+        cache_reads.credit(env, payload)
+    except Exception:
+        pass
 
 
 # The hooks that keep delta bases (delta.KEEPERS). Checked here so the

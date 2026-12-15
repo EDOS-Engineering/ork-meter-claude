@@ -259,12 +259,12 @@ def trim_text(text, budget, checked=False):
     diagnostic_count = sum(mandatory_line(line) for line in errors)
     omitted = [lines[idx] for idx in range(i, j) if idx not in protected]
     elided_bytes = sum(nbytes(line) + 1 for line in omitted)
-    marker = ["… [Ork Meter trimmed %d normalized lines (%d bytes) here]" % (len(omitted), elided_bytes)]
+    marker = ["… [Ork Meter: %d lines (%d bytes) not shown here]" % (len(omitted), elided_bytes)]
     if errors:
-        marker[0] = "… [Ork Meter trimmed %d normalized lines (%d bytes) here; %d diagnostic/context lines from that range follow]" % (
+        marker[0] = "… [Ork Meter: %d lines (%d bytes) not shown here; %d diagnostic/context lines from that range follow]" % (
             len(omitted), elided_bytes, len(errors))
         marker.extend(errors)
-        marker.append("… [end of trimmed range]")
+        marker.append("… [end of that range]")
     out = lines[:i] + marker + lines[j:]
     new_text = "\n".join(out)
     if nbytes(new_text) >= before:
@@ -285,7 +285,7 @@ def trim_list(items, budget):
     sizes = _sizes(items)
     i, j = _split(sizes, max(512, budget - 160))
     elided = items[i:j]
-    marker = "… [Ork Meter trimmed %d entries (%d bytes) here]" % (len(elided), sum(sizes[i:j]))
+    marker = "… [Ork Meter: %d entries (%d bytes) not shown here]" % (len(elided), sum(sizes[i:j]))
     out = items[:i] + [marker] + items[j:]
     info = {"bytes_before": before, "lines_elided": len(elided), "bytes_elided": sum(sizes[i:j]),
             "error_lines_kept": 0, "bytes_after": sum(nbytes(item) + 1 for item in out)}
@@ -446,7 +446,7 @@ def filter_test_output(text, checked=False):
 # repeated blank lines collapsed when that happened, "including the summary"
 # only when a summary line is present. The full output stays saved and named
 # by the caller's "Full output" line.
-FILTER_NOTE_RE = re.compile(r"… \[Ork Meter test filter: (\d+) passing-test lines omitted; [^\]\n]*\]")
+FILTER_NOTE_RE = re.compile(r"… \[Ork Meter: (\d+) passing-test lines not shown; [^\]\n]*\]")
 SUMMARY_LINE_RE = re.compile(
     r"\b\d+ (?:passed|failed|errors?|skipped)\b"                   # pytest, mocha
     r"|^(?:Tests|Test Suites):\s"                                 # jest, vitest
@@ -459,7 +459,7 @@ SUMMARY_LINE_RE = re.compile(
 def filter_note(omitted, ansi=False, collapsed=False, summary=False):
     changes = [change for change, done in (("colour codes removed", ansi), ("repeated blank lines collapsed", collapsed))
                if done]
-    return ("… [Ork Meter test filter: %d passing-test lines omitted; every other line is shown%s%s]"
+    return ("… [Ork Meter: %d passing-test lines not shown; every other line is shown%s%s]"
             % (omitted, " (%s)" % ", ".join(changes) if changes else "", ", including the summary" if summary else ""))
 
 
@@ -467,5 +467,5 @@ def after_trim(text):
     """``text`` (filtered, then trimmed further, stdout or stderr) with the
     filter's note no longer claiming that every other line is shown."""
     return FILTER_NOTE_RE.sub(
-        lambda match: "… [Ork Meter test filter: %s passing-test lines omitted; other lines trimmed where marked]"
+        lambda match: "… [Ork Meter: %s passing-test lines not shown; other lines not shown where marked]"
         % match.group(1), text)

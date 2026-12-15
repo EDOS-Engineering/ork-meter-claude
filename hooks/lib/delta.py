@@ -31,7 +31,7 @@ output the model no longer holds as the latest (#144).
 
 Pure diff rendering lives here (``render``); storage goes through
 ``session.Store``. Nothing here reads the environment: the ``delta`` lever
-(opt-in, ``ORK_METER_DELTA=on``) is checked by the hooks.
+(on by default, ``ORK_METER_DELTA=off``) is checked by the hooks.
 """
 
 import os
@@ -167,7 +167,7 @@ def render(old, new, old_label, new_label):
         return None
     if old == new:
         return "", {"added": 0, "removed": 0, "hunks": 0}
-    import difflib   # only a delta pays for it; delta is opt-in (#190)
+    import difflib   # only a delta pays for it; only a delta needs it (#190)
     lines = list(difflib.unified_diff(old_lines, new_lines, old_label, new_label, n=CONTEXT_LINES, lineterm=""))
     added = sum(1 for l in lines[2:] if l.startswith("+"))
     removed = sum(1 for l in lines[2:] if l.startswith("-"))

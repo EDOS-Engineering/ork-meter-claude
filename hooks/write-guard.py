@@ -82,12 +82,12 @@ def handle(ctx):
         return None
     kind, detail = result
     if kind == "lines":
-        reason = ("Ork Meter refused this Write: your Read of %s was compacted, and this Write would delete lines of it "
+        reason = ("Ork Meter refused this Write: your Read of %s left lines out, and this Write would delete lines of it "
                   "you have not seen: %s (their current line numbers). " % (path, write_guard.describe(detail))
                   + RECOVER % path + " A Write of this file is allowed once those lines have been read, or when it "
                   "keeps them in place.")
     else:
-        reason = ("Ork Meter refused this Write: it could not check it against your compacted Read of %s (%s). "
+        reason = ("Ork Meter refused this Write: it could not check it against your partial Read of %s (%s). "
                   % (path, detail) + RECOVER % path + " A whole-file Read of it delivered whole also clears this.")
     return hook.denied(ctx.event, reason)
 

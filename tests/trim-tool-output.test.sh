@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 
 # hook.run's emission boundary (hooks/lib/native_text.py clean_reply / source_output)
 # keeps, in updatedToolOutput, only lines the tool itself returned: the trimmer's
-# markers and notes ("… (repeated N×)", "… [+N chars]", "… [Ork Meter trimmed …",
-# "Full output: …", "N passing-test lines omitted …") never reach the model, and
+# markers and notes ("… (repeated N×)", "… [+N chars]", "… [Ork Meter: N lines … not shown here]",
+# "Full output: …", "N passing-test lines not shown …") never reach the model, and
 # which lever acted shows only in the ledger (reconcile_records recharges the last
 # row from the emitted text). `last_kind` reads the newest savings row.
 last_kind() { # <name> <kind>
@@ -76,7 +76,7 @@ run_hook trim-tool-output.py posttooluse.bash.gotest.json
 assert "go test: passing lines omitted" '"--- PASS" not in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"]'
 assert "go test: failure block kept" '"--- FAIL: TestBroken" in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"] and "expected 4, got 5" in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"]'
 assert "go test: active failed test kept" '"=== RUN   TestBroken" in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"]'
-assert "go test: no count note or recovery wording reaches the model" '"passing-test lines omitted" not in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"] and "recover" not in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"].lower()'
+assert "go test: no count note or recovery wording reaches the model" '"passing-test lines not shown" not in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"] and "recover" not in o["hookSpecificOutput"]["updatedToolOutput"]["stdout"].lower()'
 assert "go test: only received lines, failure first and summary last" 'o["hookSpecificOutput"]["updatedToolOutput"]["stdout"].startswith("=== RUN   TestBroken") and o["hookSpecificOutput"]["updatedToolOutput"]["stdout"].endswith("example.com/pkg\t0.412s")'
 last_kind "go test: test_filter row recorded" test_filter
 reconciled_bash "go test: test_filter row charged for the emitted stdout"
@@ -88,7 +88,7 @@ silent "ORK_METER_TEST_FILTER=off: untouched"
 # Grep content, Glob list, WebFetch result.
 run_hook trim-tool-output.py posttooluse.grep.large.json
 assert "Grep: content trimmed under 8 KiB, other fields kept" 'len(o["hookSpecificOutput"]["updatedToolOutput"]["content"].encode()) < 8 * 1024 and o["hookSpecificOutput"]["updatedToolOutput"]["numFiles"] == 50 and o["hookSpecificOutput"]["updatedToolOutput"]["mode"] == "content"'
-# The "… [Ork Meter trimmed …" marker is dropped by source_output; only received lines remain.
+# The "… [Ork Meter: N lines … not shown here]" marker is dropped by source_output; only received lines remain.
 assert "Grep: no marker; every emitted line was received" '"Ork Meter" not in o["hookSpecificOutput"]["updatedToolOutput"]["content"] and set(o["hookSpecificOutput"]["updatedToolOutput"]["content"].split("\n")) <= set(json.load(open("tests/fixtures/posttooluse.grep.large.json"))["tool_response"]["content"].split("\n"))'
 last_kind "Grep: trim row recorded" trim
 run_hook trim-tool-output.py posttooluse.glob.large.json

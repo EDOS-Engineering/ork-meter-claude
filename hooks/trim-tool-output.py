@@ -8,8 +8,8 @@ the session store's ``tool-output/<sha256>.txt`` (mode 0600)
 and the trimmed result ends with that path, so Claude can read it when it
 needs the rest: a plain ``cat``, ``head``, ``tail`` or ``sed -n 'A,Bp'`` of
 files in that store passes through untrimmed and is not saved again (#129). A JSON companion preserves the exact original tool response.
-Bash test-runner output also loses passing-test lines. With the opt-in
-``delta`` lever (``ORK_METER_DELTA=on``), a re-run of a command already run
+Bash test-runner output also loses passing-test lines. With the
+``delta`` lever (on by default; ``ORK_METER_DELTA=off``), a re-run of a command already run
 in this conversation (same agent, cwd and command text) is delivered as a
 unified diff against the earlier run's full stdout (hooks/lib/delta.py).
 The stored base is always the last stdout the model saw in full: any other
@@ -257,13 +257,13 @@ def bash_delta(ctx, name, response, stdout, stderr, original, budget, full_path)
     diff, info = rendered
     lines = stdout.count("\n") + 1
     if not diff:
-        body = ("Ork Meter delta: stdout is identical to the earlier run of this same command in this conversation "
+        body = ("Ork Meter: stdout is identical to the earlier run of this same command in this conversation "
                 "(%d lines, sha256 %s); see that earlier result." % (lines, meta["sha256"][:8]))
     else:
-        body = ("Ork Meter delta: this command already ran earlier in this conversation. Its stdout now (%d lines) is the "
+        body = ("Ork Meter: this command already ran earlier in this conversation. Its stdout now (%d lines) is the "
                 "earlier run's stdout with this unified diff applied (%d hunks, +%d/-%d lines; unchanged lines omitted):\n%s"
                 % (lines, info["hunks"], info["added"], info["removed"], diff))
-    new_stdout = body + "\n" + note(ctx, full_path(), original, "; set ORK_METER_DELTA=off to always get full output.")
+    new_stdout = body + "\n" + note(ctx, full_path(), original)
     before = trimmer.nbytes(stdout) + trimmer.nbytes(stderr)
     after = trimmer.nbytes(new_stdout) + trimmer.nbytes(stderr)
     if after >= before:

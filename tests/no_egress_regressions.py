@@ -322,6 +322,9 @@ class StateFilesCarryNoContent(unittest.TestCase):
                                                          [{"id": i, "v": self.canaries["TOOLOUT"]} for i in range(400)])}],
                                                      tool_use_id="toolu_canary_mcp"))
         self.hook("trim-session.py", self.payload("PostCompact", trigger="auto", compact_summary=self.canaries["PROMPT"]))
+        # Cache re-reads: a prompt pending (a state file), credited at Stop.
+        self.hook("cache-reads.py", self.payload("UserPromptSubmit", prompt=prompt))
+        self.hook("cache-reads.py", self.payload("Stop", stop_hook_active=False))
         state = self.tmp / "state/ork-meter"
         global_file = state / "plugin-features.json"
         session_files = sorted((state / features.SESSION_FEATURES_DIR).glob("*.json"))

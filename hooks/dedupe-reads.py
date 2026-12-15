@@ -21,7 +21,7 @@ content again and is handled like any other whole-file Read below (a
 re-read of a compacted view is compacted again, so it never brings the
 elided lines back or clears the Write guard's record).
 
-Changed re-reads (opt-in ``delta`` lever, ``ORK_METER_DELTA=on``): when the
+Changed re-reads (the ``delta`` lever, on by default; ``ORK_METER_DELTA=off``): when the
 same whole-file Read was delivered in full earlier this conversation and the
 file has changed, the Read result becomes a unified diff against that
 earlier content (hooks/lib/delta.py), if that is smaller. The diff is file
@@ -29,7 +29,7 @@ text, so it stays in the tool result; ``additionalContext`` carries only
 Ork Meter's own fixed note, never file content (#143).
 
 Read compaction (the ``read_guard`` lever's ``compact`` switch,
-``ORK_METER_READ_COMPACT``, opt-in since #316; hooks/lib/read_compact.py): a
+``ORK_METER_READ_COMPACT``, on by default since 2026-12-11; hooks/lib/read_compact.py): a
 whole-file Read result over ``ORK_METER_READ_GUARD_TOKENS`` (6,000 by
 default), counted as Claude Code renders it, has whole lines elided, every
 shown line exact at its own number. When that fits under the threshold the
@@ -46,7 +46,7 @@ saved for recovery like a trimmed Read's, and the ledger gets a
 
 Order and ownership, per Read result: explicit ranges and recovery reads
 pass through; an unchanged repeat is stubbed (dedupe); a changed re-read may
-be a delta (opt-in); then compaction owns every whole-file result over its
+be a delta; then compaction owns every whole-file result over its
 token threshold while it is on; the Read budget below applies only to what
 compaction doesn't own (under the threshold, results Claude Code itself cut
 short, compaction off) or gives back (no fit and no guard page, or a reply
@@ -367,11 +367,11 @@ def compaction(ctx, store, k, entry, name, response, file_info, content, file_pa
                         ledger.read_compacted(size, trimmer.nbytes(compacted) + trimmer.nbytes(context),
                                               ledger.sha256_hex(file_path), info["lines_elided"]),
                         file_path, info["elided"])
-    over = ("compacted, it is still about %d tokens, over the %d-token threshold"
+    over = ("it is still about %d tokens, over the %d-token threshold"
             % (info["tokens_after"], threshold))
     page = guard_page(ctx, content, file_path)
     if page is None:
-        return "Ork Meter compacted this Read first: %s." % over
+        return "Ork Meter: %s." % over
     page_lines, outline = page
     shown = content.split("\n")[:page_lines]
     total = content.count("\n") + 1

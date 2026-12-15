@@ -94,13 +94,13 @@ LEVERS = {
                      "lines": Tunable("ORK_METER_READ_GUARD_LINES", 300, 50, "lines", ceiling=1500),
                      # Read compaction (hooks/lib/read_compact.py): a whole-file Read over
                      # ``tokens`` (counted as Claude Code renders it) is compacted first and
-                     # paged only when it still doesn't fit. Opt-in (``compact`` defaults to
-                     # 0, #316) until the Write guard is hardened against the bypasses
-                     # found after #307; the guard runs whenever a compacted record exists.
+                     # paged only when it still doesn't fit. On by default (CTO decision,
+                     # 2026-12-11: every optimization on at install; it was opt-in since
+                     # #316); the Write guard runs whenever a compacted record exists.
                      # The ceiling is the largest Read the guard lets through whole for it
                      # (read_compact.DEFER_MAX_TOKENS).
                      "tokens": Tunable("ORK_METER_READ_GUARD_TOKENS", 6000, 1000, "tokens", ceiling=20000),
-                     "compact": Tunable("ORK_METER_READ_COMPACT", 0, 0, "switch"),
+                     "compact": Tunable("ORK_METER_READ_COMPACT", 1, 0, "switch"),
                      # The Write guard's deliberate override (#319): on lets every Write
                      # through, from the next session. Off (the default) when a pin lacks it.
                      "write_guard_override": Tunable("ORK_METER_WRITE_GUARD_OVERRIDE", 0, 0, "switch")},
@@ -121,38 +121,40 @@ LEVERS = {
         },
     },
     "audit": {"opt_outs": (), "tunables": {}},          # a command the person runs; nothing automatic
-    # Opt-in (off unless ORK_METER_CONTEXT_HYGIENE is on): /clear and /compact
-    # suggestions when a conversation's context grows large (issue #60).
-    # per_token_default: unset, it is on in a session billed per token
-    # (hooks/lib/billing.py, decided once when the session is pinned, #110).
+    # Every lever below is on by default (CTO decision, 2026-12-11: every
+    # optimization on at install); each variable is an opt-out. Until then
+    # they were opt-ins, the context nudge on by default per token (#110).
+    # /clear and /compact suggestions when a conversation's context grows
+    # large (issue #60).
     "context_hygiene": {
-        "opt_outs": (),
-        "opt_in": "ORK_METER_CONTEXT_HYGIENE",
-        "per_token_default": True,
+        "opt_outs": ("ORK_METER_CONTEXT_HYGIENE",),
         "tunables": {
             "tokens": Tunable("ORK_METER_CONTEXT_NUDGE_TOKENS", 120000, 20000, "tokens"),
             "step": Tunable("ORK_METER_CONTEXT_NUDGE_STEP", 60000, 10000, "tokens"),
             "accept_seconds": Tunable("ORK_METER_CONTEXT_NUDGE_ACCEPT_SECONDS", 600, 1, "seconds"),
         },
     },
-    # Opt-in (off unless ORK_METER_STALE_GUARD is on): hold a prompt that would
-    # re-send a large context whose prompt cache has expired (issue #101).
+    # Hold a prompt that would re-send a large context whose prompt cache has
+    # expired (issue #101).
     "stale_guard": {
-        "opt_outs": (),
-        "opt_in": "ORK_METER_STALE_GUARD",
+        "opt_outs": ("ORK_METER_STALE_GUARD",),
         "tunables": {
             "tokens": Tunable("ORK_METER_STALE_GUARD_TOKENS", 100000, 20000, "tokens"),
         },
     },
-    # Opt-in (off unless ORK_METER_DELTA is on): a re-Read of a changed file or a
-    # re-run of the same Bash command is delivered as a diff against the earlier
-    # result still in context (hooks/lib/delta.py).
-    "delta": {"opt_outs": ("ORK_METER_TRIM",), "opt_in": "ORK_METER_DELTA", "tunables": {}},
+    # A re-Read of a changed file or a re-run of the same Bash command is
+    # delivered as a diff against the earlier result still in context
+    # (hooks/lib/delta.py).
+    "delta": {"opt_outs": ("ORK_METER_TRIM", "ORK_METER_DELTA"), "tunables": {}},
 }
 ALL_FEATURES = tuple(LEVERS)
 OFF_VALUES = ("off", "0", "false", "no")
 ON_VALUES = ("on", "1", "true", "yes")
 MODE_ENV = "ORK_METER_MODE"
+# The savings line at session start (hooks/lib/savings_line.py): on unless
+# set to an off spelling. Not a lever: it saves nothing, so no signed policy
+# lists it, and a project may set it (only "off" changes anything).
+SAVINGS_LINE_ENV = "ORK_METER_SAVINGS_LINE"
 # Saved tool-output retention (hooks/lib/retention.py), shared with
 # hooks/lib/project_env.py here so neither imports the other for them.
 RETENTION_ENV = "ORK_METER_RETENTION_DAYS"
@@ -213,6 +215,11 @@ def is_on(env, name):
     return str(env.get(name, "")).strip().lower() in ON_VALUES
 
 
+def savings_line_on(env):
+    """Whether the person sees the savings line (``SAVINGS_LINE_ENV``)."""
+    return not is_off(env, SAVINGS_LINE_ENV)
+
+
 # Prompts Claude Code writes itself, not a person: a background task's completion and another session's message.
 HARNESS_PROMPTS = ("<task-notification>", "<cross-session-message")
 
@@ -228,6 +235,20 @@ def unattended(env, payload):
         return True
     prompt = (payload or {}).get("prompt")
     return isinstance(prompt, str) and prompt.lstrip().startswith(HARNESS_PROMPTS)
+
+
+def stale_guard_holds(env, payload, deadline, lines=None):
+    """True when the stale-context guard (hooks/stale-context.py) is on and
+    would hold the prompt in ``payload``: the last main-conversation turn
+    (``measure.last_turn``, read until ``deadline``, ``time.monotonic()``) is
+    stale and its context over the guard's threshold. Another prompt hook
+    asks this so it neither speaks nor counts for a prompt the guard holds.
+    ``lines`` is a transcript tail already read, if any."""
+    if not enabled(env, "stale_guard") or unattended(env, payload):
+        return False
+    import measure
+    turn = measure.last_turn((payload or {}).get("transcript_path"), deadline, lines)
+    return measure.stale_idle(turn, value(env, "stale_guard", "tokens")) is not None
 
 
 _agents = []   # memo: whether this plugin ships agent files (agents/*.md)
@@ -261,16 +282,6 @@ def policy_default(policy, feature, key, tunable):
         return tunable.default
     clamped = max(raw, tunable.floor)
     return clamped if tunable.ceiling is None else min(clamped, tunable.ceiling)
-
-
-def policy_id(env):
-    """The active signed policy's id for a message (printable, at most 64
-    characters), or None when ``env`` carries no policy."""
-    policy = getattr(env, "policy", None)
-    name = policy.get("id") if isinstance(policy, dict) else None
-    if not isinstance(name, str):
-        return None
-    return "".join(c for c in name if c.isprintable() and not c.isspace())[:64] or None
 
 
 def enabled(env, feature):
@@ -448,27 +459,22 @@ def pass_through_environment(env):
 
 
 def status_line(env):
-    """The SessionStart line for the person, from the values the hooks use.
-    None when there is nothing to say (not connected: the runtime's own
-    session-start line asks the person to connect)."""
+    """The SessionStart line for the person when savings are not running, as
+    a result, never a method (CTO rule, 2026-12-11): no lever, budget or
+    policy named. None when there is nothing to say: savings are on (the
+    savings line, hooks/lib/savings_line.py, then says what they saved) or
+    not connected (the runtime's own session-start line asks the person to
+    connect). Pure: from ``env`` alone, as ``gate`` left it."""
     state = getattr(env, "entitlement", None)
     if state == entitlement.NOT_ENTITLED:
         return entitlement.message(env)
     if state == entitlement.NOT_CONNECTED:
         return None
-    if mode(env) == "shadow":
-        return "Ork Meter: shadow capture (local tool inputs/results only; no automatic reduction)."
-    if mode(env) == "off":
-        return "Ork Meter: automatic optimization off (ORK_METER_MODE)."
-    policy = policy_id(env)
-    if not enabled(env, "trim"):
-        if policy and not policy_allows(env.policy, "trim"):
-            return "Ork Meter trim: off (policy %s)." % policy
-        return "Ork Meter trim: off (ORK_METER_TRIM=off)."
-    budgets = ", ".join("%s %dK" % (tool, trim_budget(env, tool) // KIB) for tool in TRIM_TOOLS)
-    guard = ("read guard %dK" % (value(env, "read_guard", "bytes") // KIB)
-             if enabled(env, "read_guard") else "read guard off")
-    return "Ork Meter trim: on (%s; %s).%s" % (budgets, guard, " Policy %s." % policy if policy else "")
+    if mode(env) in ("shadow", "off"):
+        return "Ork Meter savings are off in this session (%s=%s)." % (MODE_ENV, mode(env))
+    if not any(enabled(env, feature) for feature in AUTOMATIC_FEATURES):
+        return "Ork Meter savings are off in this session."
+    return None
 
 
 def plugin_version(env=None, plugin_root=None):

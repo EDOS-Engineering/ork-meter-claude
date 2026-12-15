@@ -24,6 +24,12 @@ import policy  # noqa: E402
 import project_env  # noqa: E402
 
 
+def override(env):
+    """The Write guard's override on: off by default, so the enabling value a project could plant
+    (every lever is on by default since 2026-12-11)."""
+    return features.value(env, "read_guard", "write_guard_override") == 1
+
+
 class ProjectSettingsOffOnly(unittest.TestCase):
     def setUp(self):
         project_env._cache.clear()
@@ -62,17 +68,18 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         policy.bind(ctx)
         return ctx
 
-    def test_project_cannot_enable_delta_or_record_handles(self):
+    def test_project_cannot_enable_the_write_guard_override_or_record_handles(self):
+        # Both default off; every lever is on by default since 2026-12-11, so these are what a project could enable.
         self.user({"ORK_METER_RECORD_HANDLES": "off"})
-        merged = {"ORK_METER_DELTA": "on", "ORK_METER_RECORD_HANDLES": "1"}
+        merged = {"ORK_METER_WRITE_GUARD_OVERRIDE": "on", "ORK_METER_RECORD_HANDLES": "1"}
         self.project(merged)
         ctx = self.bound(merged)
-        self.assertFalse(features.enabled(ctx.env, "delta"))
+        self.assertFalse(override(ctx.env))
         self.assertEqual(features.value(ctx.env, "trim", "record_handles"), 0)
         self.assertEqual(sorted(n for n, _, _ in ctx.ignored_project_settings), sorted(merged))
         self.assertTrue(all(p.endswith(os.path.join(".claude", "settings.json")) for _, _, p in ctx.ignored_project_settings))
         pinned = json.loads(Path(ctx.store().policy_path).read_text())["settings"]
-        self.assertEqual((pinned["ORK_METER_DELTA"], pinned["ORK_METER_RECORD_HANDLES"]), ("off", "0"))
+        self.assertEqual((pinned["ORK_METER_WRITE_GUARD_OVERRIDE"], pinned["ORK_METER_RECORD_HANDLES"]), ("0", "0"))
 
     def test_project_junk_cannot_undo_the_persons_off_switch(self):
         # A signed policy may default a switch on, where junk would read on: only an off spelling from a
@@ -101,10 +108,10 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         self.assertEqual(ctx.ignored_project_settings, ())
 
     def test_user_setting_wins_when_project_sets_the_same_enabling_value(self):
-        self.user({"ORK_METER_DELTA": "on"})
-        self.project({"ORK_METER_DELTA": "on"})
-        ctx = self.bound({"ORK_METER_DELTA": "on"})
-        self.assertTrue(features.enabled(ctx.env, "delta"))
+        self.user({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.project({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        ctx = self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.assertTrue(override(ctx.env))
         self.assertEqual(ctx.ignored_project_settings, ())
 
     def test_managed_settings_are_trusted(self):
@@ -119,19 +126,19 @@ class ProjectSettingsOffOnly(unittest.TestCase):
             self.project(raw=raw)
             # A fresh session (and pin) each time.
             self.payload = {"session_id": "malformed-%d" % len(raw), "scratchpad_dir": str(self.root / ("s%d" % len(raw)))}
-            ctx = self.bound({"ORK_METER_DELTA": "on", "ORK_METER_DEDUPE": "off"})
-            self.assertFalse(features.enabled(ctx.env, "delta"), raw[:20])
+            ctx = self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on", "ORK_METER_DEDUPE": "off"})
+            self.assertFalse(override(ctx.env), raw[:20])
             self.assertFalse(features.enabled(ctx.env, "dedupe"), "an off value always stands")
             self.assertTrue(features.enabled(ctx.env, "trim"))
         # A directory where the file should be: unreadable, so enabling values are ignored.
         (self.repo / ".claude" / "settings.json").unlink()
         (self.repo / ".claude" / "settings.json").mkdir()
-        self.assertFalse(features.enabled(self.bound({"ORK_METER_DELTA": "on"}).env, "delta"))
+        self.assertFalse(override(self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"}).env))
 
     def test_settings_local_json_is_project_level(self):
-        self.project({"ORK_METER_CONTEXT_HYGIENE": "on", "ORK_METER_MODE": "shadow"}, name="settings.local.json")
-        ctx = self.bound({"ORK_METER_CONTEXT_HYGIENE": "on", "ORK_METER_MODE": "shadow"})
-        self.assertFalse(features.enabled(ctx.env, "context_hygiene"))
+        self.project({"ORK_METER_WRITE_GUARD_OVERRIDE": "on", "ORK_METER_MODE": "shadow"}, name="settings.local.json")
+        ctx = self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on", "ORK_METER_MODE": "shadow"})
+        self.assertFalse(override(ctx.env))
         self.assertEqual(features.mode(ctx.env), "reduce")
         self.assertTrue(all(p.endswith("settings.local.json") for _, _, p in ctx.ignored_project_settings))
 
@@ -140,7 +147,7 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         self.assertTrue(honoured("ORK_METER_MODE", "off") and honoured("ORK_METER_MODE", "junk"))
         self.assertFalse(honoured("ORK_METER_MODE", "reduce") or honoured("ORK_METER_MODE", "shadow"))
         self.assertTrue(honoured("ORK_METER_TRIM", "off") and not honoured("ORK_METER_TRIM", "on"))
-        self.assertTrue(honoured("ORK_METER_DELTA", "no") and not honoured("ORK_METER_DELTA", "YES"))
+        self.assertTrue(honoured("ORK_METER_WRITE_GUARD_OVERRIDE", "no") and not honoured("ORK_METER_WRITE_GUARD_OVERRIDE", "YES"))
         self.assertTrue(honoured("ORK_METER_RECORD_HANDLES", "0") and not honoured("ORK_METER_RECORD_HANDLES", "true"))
         self.assertTrue(honoured("ORK_METER_LOOP_STOP", "off") and not honoured("ORK_METER_LOOP_STOP", "1"))
         self.assertFalse(honoured("ORK_METER_TRIM_BUDGET_BASH", "1k") or honoured("ORK_METER_TRIM_BUDGET_BASH", "999k"))
@@ -159,82 +166,85 @@ class ProjectSettingsOffOnly(unittest.TestCase):
 
     def test_project_that_is_the_user_config_directory_is_trusted(self):
         self.env["CLAUDE_PROJECT_DIR"] = str(self.home)
-        self.user({"ORK_METER_DELTA": "on"})
-        self.assertTrue(features.enabled(self.bound({"ORK_METER_DELTA": "on"}).env, "delta"))
+        self.user({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.assertTrue(override(self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"}).env))
 
     def test_payload_cwd_when_project_dir_is_unset(self):
         del self.env["CLAUDE_PROJECT_DIR"]
         self.payload["cwd"] = str(self.repo)
-        self.project({"ORK_METER_DELTA": "on"})
-        self.assertFalse(features.enabled(self.bound({"ORK_METER_DELTA": "on"}).env, "delta"))
+        self.project({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.assertFalse(override(self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"}).env))
 
     def test_session_start_says_once_what_was_ignored(self):
-        self.project({"ORK_METER_DELTA": "on"})
+        self.project({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
         payload = dict(self.payload, hook_event_name="SessionStart", source="startup")
         env = clean_environ()
-        env.update(self.env, ORK_METER_DELTA="on")
+        # The savings line off: it would count sessions published from the system temp directories.
+        env.update(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on", ORK_METER_SAVINGS_LINE="off")
         result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "hooks/lib/run.py"), str(ROOT / "hooks/trim-session.py")],
                                 input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The notice is built (project_env.notice) but hook.run strips every systemMessage at the
-        # emission boundary (native_text.clean_reply): nothing reaches stdout, and the ignored
-        # opt-in is absent from the lever file the session start wrote.
-        self.assertEqual(result.stdout, "")
-        state = json.loads((self.root / "state/ork-meter/plugin-features.json").read_text())
-        self.assertNotIn("delta", state["features"])
-        message = project_env.notice((("ORK_METER_DELTA", "on", str(self.repo / ".claude" / "settings.json")),))
-        self.assertIn("ignored ORK_METER_DELTA in " + str(self.repo / ".claude" / "settings.json"), message)
-        self.assertIn("only turn levers off", message)
+        # The person sees how many settings were ignored, and where; never the setting's name
+        # (it names a lever) nor the project's value.
+        settings = str(self.repo / ".claude" / "settings.json")
+        self.assertEqual(json.loads(result.stdout), {"systemMessage": (
+            "Ork Meter ignored 1 setting in %s: a project's settings can only turn savings off. To change one, "
+            "set it in your user settings (~/.claude/settings.json) instead." % settings)})
+        message = project_env.notice((("ORK_METER_WRITE_GUARD_OVERRIDE", "on", settings),
+                                      ("ORK_METER_TRIM_BUDGET_BASH", "1", settings), ("ORK_METER_MODE", "x", "/b")))
+        self.assertTrue(message.startswith("Ork Meter ignored 2 settings in %s; 1 setting in /b: " % settings), message)
+        self.assertNotIn("ORK_METER_WRITE_GUARD_OVERRIDE", message)
+        self.assertNotIn("BUDGET", message)
 
     def test_no_project_file_leaves_env_untouched(self):
-        env = dict(self.env, ORK_METER_DELTA="on")
+        env = dict(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on")
         self.assertIs(project_env.trusted(env)[0], env)
-        self.assertTrue(features.enabled(self.bound({"ORK_METER_DELTA": "on"}).env, "delta"))
+        self.assertTrue(override(self.bound({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"}).env))
 
     def test_project_cannot_point_user_settings_at_itself(self):
         for redirect in ({"CLAUDE_CONFIG_DIR": str(self.repo / ".claude")}, {"HOME": str(self.repo)}):
             project_env._cache.clear()
-            merged = dict(redirect, ORK_METER_DELTA="on")
+            merged = dict(redirect, ORK_METER_WRITE_GUARD_OVERRIDE="on")
             self.project(merged)
             env, ignored = project_env.trusted(dict(self.env, **merged), {"cwd": str(self.repo)})
-            self.assertFalse(features.enabled(env, "delta"), redirect)
-            self.assertEqual([n for n, _, _ in ignored], ["ORK_METER_DELTA"], redirect)
+            self.assertFalse(override(env), redirect)
+            self.assertEqual([n for n, _, _ in ignored], ["ORK_METER_WRITE_GUARD_OVERRIDE"], redirect)
 
     def test_redirected_home_without_a_real_home_means_no_user_settings(self):
-        self.user({"ORK_METER_DELTA": "on"})
-        self.project({"USERPROFILE": str(self.repo), "ORK_METER_DELTA": "on"})
+        self.user({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.project({"USERPROFILE": str(self.repo), "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
         with patch.object(project_env, "_real_home", lambda: None):
-            env, _ = project_env.trusted(dict(self.env, ORK_METER_DELTA="on"), {"cwd": str(self.repo)})
-        self.assertFalse(features.enabled(env, "delta"))
+            env, _ = project_env.trusted(dict(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on"), {"cwd": str(self.repo)})
+        self.assertFalse(override(env))
 
     def test_project_dir_from_env_does_not_hide_the_cwd_project(self):
         (self.repo / ".git").mkdir()
         (self.repo / "src" / "deep").mkdir(parents=True)
-        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_DELTA": "on"})
-        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on")
+        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_WRITE_GUARD_OVERRIDE="on")
         env, ignored = project_env.trusted(live, {"cwd": str(self.repo / "src" / "deep")})
-        self.assertFalse(features.enabled(env, "delta"))
+        self.assertFalse(override(env))
         self.assertEqual(ignored[0][2], str(self.repo / ".claude" / "settings.json"))
 
     def test_windows_names_compare_case_insensitively(self):
-        self.project({"ork_meter_delta": "on", "Ork_Meter_Trim": "off"})
+        self.project({"ork_meter_write_guard_override": "on", "Ork_Meter_Trim": "off"})
         with patch.object(project_env, "_case_insensitive", lambda: True):
-            env, ignored = project_env.trusted(dict(self.env, ORK_METER_DELTA="on", ORK_METER_TRIM="off"))
-        self.assertFalse(features.enabled(dict(env, ORK_METER_TRIM="on"), "delta"))
+            env, ignored = project_env.trusted(dict(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on", ORK_METER_TRIM="off"))
+        self.assertFalse(override(dict(env, ORK_METER_TRIM="on")))
         self.assertEqual(env["ORK_METER_TRIM"], "off")
-        self.assertEqual([n for n, _, _ in ignored], ["ORK_METER_DELTA"])
+        self.assertEqual([n for n, _, _ in ignored], ["ORK_METER_WRITE_GUARD_OVERRIDE"])
 
     def test_a_default_value_is_not_reported(self):
-        self.project({"ORK_METER_TRIM": "on", "ORK_METER_DELTA": "off"})
+        self.project({"ORK_METER_TRIM": "on", "ORK_METER_WRITE_GUARD_OVERRIDE": "off"})
         env, ignored = project_env.trusted(dict(self.env, ORK_METER_TRIM="on", ORK_METER_DELTA="off"))
         self.assertTrue(features.enabled(env, "trim"))
         self.assertEqual(ignored, ())
 
     def test_managed_settings_drop_ins_are_trusted(self):
-        self.settings(self.root / "managed-settings.d" / "10-ork.json", {"ORK_METER_DELTA": "on"})
-        self.project({"ORK_METER_DELTA": "on"})
-        env, ignored = project_env.trusted(dict(self.env, ORK_METER_DELTA="on"))
-        self.assertTrue(features.enabled(env, "delta"))
+        self.settings(self.root / "managed-settings.d" / "10-ork.json", {"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.project({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        env, ignored = project_env.trusted(dict(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on"))
+        self.assertTrue(override(env))
         self.assertEqual(ignored, ())
 
     def test_project_retention_never_reaches_the_global_value(self):
@@ -288,31 +298,31 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         (self.repo / ".git").mkdir()
         (self.repo / "sub" / ".claude").mkdir(parents=True)
         self.settings(self.repo / "sub" / ".claude" / "settings.json", {"ORK_METER_TRIM": "off"})
-        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_DELTA": "on"})
-        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on", ORK_METER_TRIM="off")
+        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_WRITE_GUARD_OVERRIDE="on", ORK_METER_TRIM="off")
         env, ignored = project_env.trusted(live, {"cwd": str(self.repo / "sub")})
-        self.assertFalse(features.enabled(env, "delta"))
+        self.assertFalse(override(env))
         self.assertFalse(features.enabled(env, "trim"), "the nested off value still stands")
         self.assertEqual([(n, p) for n, _, p in ignored],
-                         [("ORK_METER_DELTA", str(self.repo / ".claude" / "settings.json"))])
+                         [("ORK_METER_WRITE_GUARD_OVERRIDE", str(self.repo / ".claude" / "settings.json"))])
 
     def test_the_walk_stops_at_the_checkouts_root(self):
         (self.repo / ".git").mkdir()
         (self.repo / "sub").mkdir()
         above = self.root / ".claude" / "settings.json"
-        self.settings(above, {"ORK_METER_DELTA": "on"})
-        project_env.trusted(dict(self.env, ORK_METER_DELTA="on"), {"cwd": str(self.repo / "sub")})
+        self.settings(above, {"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        project_env.trusted(dict(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on"), {"cwd": str(self.repo / "sub")})
         self.assertIn(str(self.repo / ".claude" / "settings.json"), project_env._cache)
         self.assertNotIn(str(above), project_env._cache, "above the .git: another checkout's, or none")
 
     def test_no_payload_cwd_uses_the_hooks_own_working_directory(self):
         (self.repo / ".git").mkdir()
-        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_DELTA": "on"})
-        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on")
+        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_WRITE_GUARD_OVERRIDE="on")
         with patch.object(project_env.os, "getcwd", lambda: str(self.repo)):
             env, ignored = project_env.trusted(live, {})
-        self.assertFalse(features.enabled(env, "delta"))
-        self.assertEqual([n for n, _, _ in ignored], ["ORK_METER_DELTA"])
+        self.assertFalse(override(env))
+        self.assertEqual([n for n, _, _ in ignored], ["ORK_METER_WRITE_GUARD_OVERRIDE"])
 
     def test_no_working_directory_at_all_trusts_no_enabling_value(self):
         # Grakk: no payload cwd, os.getcwd() failing and a distrusted
@@ -320,50 +330,50 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         # lever setting is resolved as if a project had set it.
         def gone():
             raise FileNotFoundError("cwd removed")
-        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on", ORK_METER_TRIM="off")
+        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_WRITE_GUARD_OVERRIDE="on", ORK_METER_TRIM="off")
         with patch.object(project_env.os, "getcwd", gone):
             env, ignored = project_env.trusted(live, {})
-            self.assertFalse(features.enabled(env, "delta"))
+            self.assertFalse(override(env))
             self.assertFalse(features.enabled(env, "trim"), "an off value always stands")
-            self.assertEqual([(n, p) for n, _, p in ignored], [("ORK_METER_DELTA", project_env.UNKNOWN_PROJECT)])
+            self.assertEqual([(n, p) for n, _, p in ignored], [("ORK_METER_WRITE_GUARD_OVERRIDE", project_env.UNKNOWN_PROJECT)])
             self.assertIn("could not be determined", project_env.notice(ignored))
         # The person's own setting still turns it on.
         project_env._cache.clear()
-        self.user({"ORK_METER_DELTA": "on"})
+        self.user({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
         live.pop("ORK_METER_TRIM")   # delta needs trim on
         with patch.object(project_env.os, "getcwd", gone):
             env, ignored = project_env.trusted(live, {})
-            self.assertTrue(features.enabled(env, "delta"))
+            self.assertTrue(override(env))
             self.assertEqual(ignored, ())
 
     def test_non_text_values_are_untrusted_and_reported(self):
         # Grakk: ["on"] or {"x": 1} were dropped by _text() and never marked
         # untrusted, though Claude Code may still pass ["on"] on as "on".
         self.user({"ORK_METER_RECORD_HANDLES": "off"})
-        self.project({"ORK_METER_DELTA": ["on"], "ORK_METER_RECORD_HANDLES": {"x": 1},
+        self.project({"ORK_METER_WRITE_GUARD_OVERRIDE": ["on"], "ORK_METER_RECORD_HANDLES": {"x": 1},
                       "ORK_METER_DEDUPE": None})
-        live = dict(self.env, ORK_METER_DELTA="on", ORK_METER_RECORD_HANDLES="[object Object]")
+        live = dict(self.env, ORK_METER_WRITE_GUARD_OVERRIDE="on", ORK_METER_RECORD_HANDLES="[object Object]")
         env, ignored = project_env.trusted(live)
-        self.assertFalse(features.enabled(env, "delta"))
+        self.assertFalse(override(env))
         self.assertEqual(features.value(env, "trim", "record_handles"), 0)
         self.assertEqual(sorted(n for n, _, _ in ignored),
-                         ["ORK_METER_DEDUPE", "ORK_METER_DELTA", "ORK_METER_RECORD_HANDLES"])
+                         ["ORK_METER_DEDUPE", "ORK_METER_RECORD_HANDLES", "ORK_METER_WRITE_GUARD_OVERRIDE"])
         # From the person's own settings the lever stays on; the project's
         # malformed value is still reported.
         project_env._cache.clear()
-        self.user({"ORK_METER_DELTA": "on"})
+        self.user({"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
         env, ignored = project_env.trusted(live)
-        self.assertTrue(features.enabled(env, "delta"))
-        self.assertIn("ORK_METER_DELTA", [n for n, _, _ in ignored])
+        self.assertTrue(override(env))
+        self.assertIn("ORK_METER_WRITE_GUARD_OVERRIDE", [n for n, _, _ in ignored])
 
     def test_a_non_text_home_variable_distrusts_the_home(self):
         # Claude Code may turn ["/x"] into "/x": user settings then come from
         # the account's real home, not from the one the project points at.
         elsewhere = self.root / "elsewhere"
-        self.settings(elsewhere / ".claude" / "settings.json", {"ORK_METER_DELTA": "on"})
-        self.project({"HOME": [str(elsewhere)], "ORK_METER_DELTA": "on"})
-        env, _ = project_env.trusted(dict(self.env, HOME=str(elsewhere), ORK_METER_DELTA="on"))
-        self.assertFalse(features.enabled(env, "delta"))
+        self.settings(elsewhere / ".claude" / "settings.json", {"ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        self.project({"HOME": [str(elsewhere)], "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        env, _ = project_env.trusted(dict(self.env, HOME=str(elsewhere), ORK_METER_WRITE_GUARD_OVERRIDE="on"))
+        self.assertFalse(override(env))
 
     # --- follow-ups from the #184 review (#185) -------------------------------
 
@@ -373,12 +383,12 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         (self.repo / ".git").mkdir()
         (self.repo / "sub" / "src").mkdir(parents=True)
         (self.repo / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")
-        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_DELTA": "on"})
-        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on")
+        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_WRITE_GUARD_OVERRIDE="on")
         env, ignored = project_env.trusted(live, {"cwd": str(self.repo / "sub" / "src")})
-        self.assertFalse(features.enabled(env, "delta"))
+        self.assertFalse(override(env))
         self.assertEqual([(n, p) for n, _, p in ignored],
-                         [("ORK_METER_DELTA", str(self.repo / ".claude" / "settings.json"))])
+                         [("ORK_METER_WRITE_GUARD_OVERRIDE", str(self.repo / ".claude" / "settings.json"))])
 
     def test_a_submodule_is_its_own_project_for_retention(self):
         (self.repo / ".git").mkdir()
@@ -419,8 +429,8 @@ class ProjectSettingsOffOnly(unittest.TestCase):
             self.skipTest("no sticky world-writable directories on this platform")
         planted = shared / ".claude" / "settings.json"
         above = self.root / ".claude" / "settings.json"
-        self.settings(planted, {"ORK_METER_DELTA": "off"})
-        self.settings(above, {"ORK_METER_DELTA": "off"})
+        self.settings(planted, {"ORK_METER_WRITE_GUARD_OVERRIDE": "off"})
+        self.settings(above, {"ORK_METER_WRITE_GUARD_OVERRIDE": "off"})
         own = shared / "me" / ".claude" / "settings.json"
         self.settings(own, {"ORK_METER_TRIM": "off"})
         env = {k: v for k, v in self.env.items() if k != "CLAUDE_PROJECT_DIR"}
@@ -440,14 +450,14 @@ class ProjectSettingsOffOnly(unittest.TestCase):
         (self.repo / "a" / "b").mkdir(parents=True)
         self.user({"ORK_METER_RECORD_HANDLES": "off"})
         self.settings(self.repo / "a" / ".claude" / "settings.json", {"ORK_METER_RECORD_HANDLES": "1"})
-        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_DELTA": "on"})
-        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_DELTA="on", ORK_METER_RECORD_HANDLES="1")
+        self.project({"CLAUDE_PROJECT_DIR": "/", "ORK_METER_WRITE_GUARD_OVERRIDE": "on"})
+        live = dict(self.env, CLAUDE_PROJECT_DIR="/", ORK_METER_WRITE_GUARD_OVERRIDE="on", ORK_METER_RECORD_HANDLES="1")
         env, ignored = project_env.trusted(live, {"cwd": str(self.repo / "a" / "b")})
-        self.assertFalse(features.enabled(env, "delta"))
+        self.assertFalse(override(env))
         self.assertEqual(features.value(env, "trim", "record_handles"), 0)
         self.assertEqual(sorted((n, p) for n, _, p in ignored),
-                         [("ORK_METER_DELTA", str(self.repo / ".claude" / "settings.json")),
-                          ("ORK_METER_RECORD_HANDLES", str(self.repo / "a" / ".claude" / "settings.json"))])
+                         [("ORK_METER_RECORD_HANDLES", str(self.repo / "a" / ".claude" / "settings.json")),
+                          ("ORK_METER_WRITE_GUARD_OVERRIDE", str(self.repo / ".claude" / "settings.json"))])
 
     def test_retention_bounds_are_shared_with_retention(self):
         import retention

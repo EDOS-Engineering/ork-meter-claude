@@ -630,7 +630,9 @@ class SessionStateAndGaps(unittest.TestCase):
         for sid in (None, "", 7):
             self.assertIsNone(stale.state_path(self.env, sid))
             self.assertIsNone(features.session_state_path(self.env, "context-nudges", sid, create=False))
-        self.assertEqual(set(start.STATE_DIRS), {stale.STATE_DIR, nudge.NUDGE_DIR, start.NUDGE_DIR, start.CONTEXT_NUDGE_DIR})
+        import cache_reads
+        self.assertEqual(set(start.STATE_DIRS), {stale.STATE_DIR, nudge.NUDGE_DIR, start.NUDGE_DIR, start.CONTEXT_NUDGE_DIR,
+                                                 cache_reads.PENDING_DIR})
         missing = os.path.join(state, "not-made")
         self.assertEqual(features.session_state_path(self.env, "not-made", "s", create=False), os.path.join(missing, "s.json"))
         self.assertFalse(os.path.exists(missing), "create=False makes nothing")

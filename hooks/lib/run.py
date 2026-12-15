@@ -24,15 +24,15 @@ LAUNCHED_AT = os.environ.pop("ORK_HOOK_LAUNCHED_AT", None)
 import importlib.util  # noqa: E402
 import sys  # noqa: E402
 
-# Hook script name -> the variable of the opt-in lever without which it does
+# Hook script name -> the variable of an opt-in lever without which it does
 # nothing (features.OPT_INS; tests/stale-context.test.sh checks they agree).
 # Unset, such a lever is off, so anything but an on spelling is certainly off.
-OFF_UNLESS_ON = {"stale-context": "ORK_METER_STALE_GUARD"}
-# Hook script name -> the variable of an opt-in lever with a per-token default
-# (features.PER_TOKEN_DEFAULTS): unset, it may be on (billing is decided
-# when the session is pinned), so only an explicit off spelling is certainly
-# off (tests/context-nudge.test.sh checks).
-OFF_WHEN_OFF = {"context-nudge": "ORK_METER_CONTEXT_HYGIENE"}
+# Empty since every lever is on by default (2026-12-11).
+OFF_UNLESS_ON = {}
+# Hook script name -> the variable that turns its lever off (an opt-out of a
+# lever on by default): only an explicit off spelling is certainly off
+# (tests/context-nudge.test.sh and tests/stale-context.test.sh check).
+OFF_WHEN_OFF = {"context-nudge": "ORK_METER_CONTEXT_HYGIENE", "stale-context": "ORK_METER_STALE_GUARD"}
 ON_VALUES = ("on", "1", "true", "yes")   # features.ON_VALUES
 OFF_VALUES = ("off", "0", "false", "no")   # features.OFF_VALUES
 MODE_ENV = "ORK_METER_MODE"   # features.MODE_ENV
@@ -55,11 +55,9 @@ def certainly_off(variable, env):
 
 def explicitly_off(variable, env):
     """True when ``variable`` is set to an off spelling in ``env``. That holds
-    for any opt-in, including one with a per-token default: project_env
-    keeps an off value (it only replaces values that turn something on),
-    a new pin records it as set (features.with_billing_defaults leaves an
-    explicit setting alone), and an off spelling overrides an existing pin
-    at once (features.apply_policy_settings)."""
+    for a lever's opt-out: project_env keeps an off value (a project may only
+    turn things off), a new pin records it, and an off spelling overrides an
+    existing pin at once (features.apply_policy_settings)."""
     return _spelling(variable, env) in OFF_VALUES
 
 

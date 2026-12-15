@@ -1,5 +1,10 @@
-"""Print the Ork Meter token-trim savings for a session: estimates next to
-measurements, each labelled.
+"""Print what Ork Meter saved for a session: estimated tokens saved, the
+share of the handled tool output that was saved, cache re-reads avoided and
+any estimated value, split by plugin and by day, next to the session's
+measured usage, each labelled.
+
+The text report shows results only (CTO rule, 2026-12-11): never a ledger
+kind or a technique's name. ``--json`` keeps the ledger's kinds as data.
 
 Usage:
   savings.py --session <session-id>      find the session's store (scratchpad or tempdir fallback)
@@ -8,18 +13,21 @@ Usage:
   savings.py ... --json                  machine-readable output
 
 Reads only local files from the session store (hooks/lib/session.py):
-``savings.jsonl`` (estimates), ``session.json`` (the transcript path) and
-``session-summary.json``. Sends nothing.
+``savings.jsonl`` (estimates), ``cache-reads.json`` (cache re-reads avoided),
+``session.json`` (the transcript path) and ``session-summary.json``. Sends
+nothing.
 """
 
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks/lib"))
 
+import cache_reads  # noqa: E402
 import ledger    # noqa: E402
 import measure   # noqa: E402
 import policy    # noqa: E402
@@ -27,7 +35,11 @@ import session   # noqa: E402
 
 HEURISTIC = ("Estimated with a 4-bytes-per-token heuristic from avoided tool-output bytes. "
              "Not measured by the model's tokenizer and not a billing figure.")
-COLUMNS = "%-12s %13s %14s %13s %15s %20s"
+COLUMNS = "%-12s %-10s %14s %8s %23s"
+PLUGIN = "Claude Code"
+DAY = re.compile(r"\d{4}-\d\d-\d\d\Z")
+UNDATED = "undated"
+SHARE_NOTE = "Saved % is the share of the tool output Ork Meter handled that was kept out of Claude's context."
 
 
 def load_session(store, measure_live=True):
@@ -46,8 +58,58 @@ def load_session(store, measure_live=True):
     if measured is None:
         measured = measure.unavailable("no transcript path recorded for this session yet")
     return {"session_id": info.get("session_id"), "rows": rows, "measured": measured,
+            "cache_read_days": cache_read_days(store),
             "accounting_gaps": store.accounting_gaps(), "ledger_coverage": scan["status"],
             "ledger_read_issues": scan["issues"], "policy": policy.report(store, os.environ, rows)}
+
+
+def cache_read_days(store):
+    """``{day: tokens}``: the cache re-reads avoided this session's store has
+    counted (hooks/lib/cache_reads.py), read without changing the file."""
+    data = session.read_json(cache_reads.state_path(store))
+    days = data.get("days") if isinstance(data, dict) and data.get("v") == cache_reads.VERSION else None
+    out = {}
+    for day, kinds in (days.items() if isinstance(days, dict) else ()):
+        if isinstance(day, str) and DAY.match(day) and isinstance(kinds, dict):
+            tokens = sum(n for n in kinds.values() if type(n) is int and 0 <= n <= cache_reads.MAX_TOKENS)
+            if tokens:
+                out[day] = tokens
+    return out
+
+
+def add_days(*days):
+    total = {}
+    for one in days:
+        for day, tokens in one.items():
+            total[day] = total.get(day, 0) + tokens
+    return total
+
+
+def day_of(row):
+    ts = row.get("ts")
+    return ts[:10] if isinstance(ts, str) and DAY.match(ts[:10]) else UNDATED
+
+
+def by_day(rows, cache_days):
+    """One entry per UTC day: the estimated tokens saved, the bytes handled
+    and saved, and the cache re-reads avoided. Duplicates are left out first,
+    as in ``ledger.summarise``, so the days add up to its totals."""
+    counted, _ = ledger.split_duplicates(rows)
+    groups = {}
+    for row in counted:
+        groups.setdefault(day_of(row), []).append(row)
+    days = sorted(set(groups) | set(cache_days), key=lambda d: (d == UNDATED, d))
+    out = []
+    for day in days:
+        totals = ledger.summarise(groups.get(day, []))["totals"]
+        out.append({"day": day, "est_tokens_avoided": totals["est_tokens_avoided"],
+                    "bytes_before": totals["bytes_before"], "bytes_avoided": totals["bytes_avoided"],
+                    "est_cache_read_tokens_avoided": cache_days.get(day, 0)})
+    return out
+
+
+def share(avoided, before):
+    return "%d%%" % round(100.0 * avoided / before) if before > 0 else "-"
 
 
 def measured_total(sessions):
@@ -79,20 +141,22 @@ def fmt(n):
     return "{:,}".format(int(n))
 
 
-def print_table(summary):
-    """One line per byte-intervention kind and the summary's totals. Count-only
-    events are neither lines nor part of the total (``ledger.summarise``)."""
-    header = COLUMNS % ("kind", "interventions", "bytes before", "bytes after", "gross bytes avoided",
-                        "gross est. tokens avoided")
+def print_table(summary, days):
+    """The headline, then one line per plugin and day, then the total. Results
+    only: no ledger kind is ever a label here."""
+    t = summary["totals"]
+    cache = sum(d["est_cache_read_tokens_avoided"] for d in days)
+    print("Estimated tokens saved (gross, before recovered output): %s (%s of the tool output handled). "
+          "Cache re-reads avoided: %s (a minimum)."
+          % (fmt(t["est_tokens_avoided"]), share(t["bytes_avoided"], t["bytes_before"]), fmt(cache)))
+    header = COLUMNS % ("plugin", "day", "tokens saved", "saved %", "cache re-reads avoided")
     print(header)
     print("-" * len(header))
-    for kind, b in summary["by_kind"].items():
-        if b["counts_as"] == "intervention":
-            print(COLUMNS % (ledger.label(kind), fmt(b["count"]), fmt(b["bytes_before"]), fmt(b["bytes_after"]),
-                             fmt(b["bytes_avoided"]), fmt(b["est_tokens_avoided"])))
-    t = summary["totals"]
-    print(COLUMNS % ("total", fmt(t["interventions"]), fmt(t["bytes_before"]), fmt(t["bytes_after"]),
-                     fmt(t["bytes_avoided"]), fmt(t["est_tokens_avoided"])))
+    for d in days:
+        print(COLUMNS % (PLUGIN, d["day"], fmt(d["est_tokens_avoided"]), share(d["bytes_avoided"], d["bytes_before"]),
+                         fmt(d["est_cache_read_tokens_avoided"])))
+    print(COLUMNS % ("total", "", fmt(t["est_tokens_avoided"]), share(t["bytes_avoided"], t["bytes_before"]), fmt(cache)))
+    print(SHARE_NOTE)
 
 
 def print_measured(measured):
@@ -108,47 +172,36 @@ def print_measured(measured):
         print("Measured from transcript: unavailable (%s)." % measured.get("reason", "unknown"))
 
 
-def print_events(summary, rows):
-    """The count-only events: counts from the summary, details from the rows."""
-    runs = ledger.count(summary, "haiku_agent")
-    if runs:
-        measured_runs = [r for r in rows if r.get("kind") == "haiku_agent"
-                         and r.get("measured_status") in ("ok", "partial")]
-        total_in = sum(int(r.get("measured_input_tokens", 0)) + int(r.get("measured_cache_read_input_tokens", 0))
-                       + int(r.get("measured_cache_creation_input_tokens", 0)) for r in measured_runs)
-        total_out = sum(int(r.get("measured_output_tokens", 0)) for r in measured_runs)
-        agent_types = sorted(set(str(r.get("agent_type")) for r in rows if r.get("kind") == "haiku_agent"))
-        print("Haiku agents: %d runs (%s). Measured inside the agents' own transcripts: %s prompt tokens, %s output "
-              "tokens over %d runs; that work stayed out of the main context, which is not itself a measured saving."
-              % (runs, ", ".join(agent_types), fmt(total_in), fmt(total_out), len(measured_runs)))
-    nudges = ledger.count(summary, "cache_nudge")
-    accepted = ledger.count(summary, "cache_nudge_accepted")
-    if nudges or accepted:
-        usd = sum(float(r.get("est_cache_write_usd_avoided", 0) or 0) for r in rows
-                  if r.get("kind") == "cache_nudge_accepted")
-        print("Cache nudges: %d shown, %d followed by /clear within the window (estimated cache rewrite avoided: "
-              "$%.2f, Claude Code's own estimate)." % (nudges, accepted, usd))
-    warnings = ledger.count(summary, "loop_warning")
-    stops = ledger.count(summary, "loop_stop")
-    if warnings or stops:
-        print("Loop guard: %d warnings, %d stops." % (warnings, stops))
-    recoveries = ledger.count(summary, "recovery")
-    if recoveries:
-        returned = summary["by_kind"]["recovery"]["bytes_after"]
-        print("Recovery: %d requests returned %s additional bytes; no avoided tokens claimed." %
-              (recoveries, fmt(returned)))
+def print_value(rows):
+    """Estimated value where the records carry one: cache rewrites avoided when
+    a large conversation was cleared after the advice (Claude Code's own
+    estimate)."""
+    usd = sum(float(r.get("est_cache_write_usd_avoided", 0) or 0) for r in rows
+              if r.get("kind") == "cache_nudge_accepted")
+    if usd > 0:
+        print("Estimated value: $%.2f in cache rewrites avoided (Claude Code's own estimate)." % usd)
 
 
-def render(as_json, title, summary, measured, fields, rows=None):
+def print_recovered(summary):
+    recovered = ledger.count(summary, "recovery")
+    if recovered:
+        print("Recovered output: %d requests returned %s bytes, already taken off the net figure." %
+              (recovered, fmt(summary["by_kind"]["recovery"]["bytes_after"])))
+
+
+def render(as_json, title, summary, measured, fields, rows, cache_days, events=False):
     """Print one report from the one ledger summary: as JSON (``fields``, the
-    summary as ``estimated``, the measurement), or as the table, the
-    measurement and, given ``rows``, the session's events. The estimate's
-    label, ``HEURISTIC``, is added here and nowhere else."""
+    summary as ``estimated``, the split by day, the measurement), or as text:
+    the results by plugin and day, the measurement and, with ``events``, any
+    estimated value. The estimate's label, ``HEURISTIC``, is added here and
+    nowhere else."""
+    days = by_day(rows, cache_days)
     incomplete = fields.get("accounting_status") not in (None, "ok")
     if incomplete:
         summary = dict(summary, totals=dict(summary["totals"], net_bytes_avoided=None, est_net_tokens_avoided=None))
     if as_json:
-        print(json.dumps(dict(fields, estimated=summary, measured=measured, heuristic=HEURISTIC),
+        print(json.dumps(dict(fields, estimated=summary, measured=measured, heuristic=HEURISTIC,
+                              plugin=PLUGIN, by_day=days),
                          indent=2, sort_keys=True))
         return
     print(title)
@@ -162,13 +215,14 @@ def render(as_json, title, summary, measured, fields, rows=None):
         health = pin.get("reducer_health", {})
         disabled = [entry["scope"] for entry in health.get("entries", []) if entry.get("disabled")]
         if disabled:
-            print("Disabled automatic reducers: %s. Exact recovery remains available." % ", ".join(disabled))
+            print("Savings paused after repeated errors in %d place%s this session: output there arrives in full, "
+                  "and the full output can still be recovered." % (len(disabled), "" if len(disabled) == 1 else "s"))
         if health.get("status") == "partial":
-            print("Reducer diagnostics are incomplete; affected paths use pass-through.")
-    print_table(summary)
+            print("Diagnostics are incomplete; where unsure, output arrives in full.")
+    print_table(summary, days)
     duplicates = summary["totals"].get("duplicate_call_rows", 0)
     if duplicates:
-        print("Duplicate rows: %d ledger rows repeat a tool call already counted for the same kind "
+        print("Duplicate rows: %d records repeat a tool call already counted "
               "(%s bytes); left out of the table and totals." %
               (duplicates, fmt(summary["totals"].get("duplicate_call_bytes", 0))))
     if incomplete:
@@ -178,14 +232,15 @@ def render(as_json, title, summary, measured, fields, rows=None):
         else:
             print("Accounting incomplete: ledger read coverage is %s; estimates cover valid rows only." %
                   fields.get("ledger_coverage", "partial"))
-        print("Net estimate after recovery: unavailable (partial accounting).")
+        print("Net estimate after recovered output: unavailable (partial accounting).")
     else:
         totals = summary["totals"]
-        print("Net estimate after recorded recovery: %s bytes, %g estimated tokens (bytes/4)." %
+        print("Net estimate after recovered output: %s bytes, %g estimated tokens (bytes/4)." %
               (fmt(totals["net_bytes_avoided"]), totals["est_net_tokens_avoided"]))
+    print_recovered(summary)
+    if events:
+        print_value(rows)
     print_measured(measured)
-    if rows is not None:
-        print_events(summary, rows)
     print(HEURISTIC)
 
 
@@ -222,7 +277,8 @@ def main(argv=None):
                ledger.summarise(rows), measured_total(sessions), {"sessions": len(sessions),
                "accounting_gap_count": len(gaps), "ledger_read_issue_count": read_issues,
                "accounting_status": "partial" if gaps or read_issues else "ok",
-               "session_policies": [{"session_id": s["session_id"], **s["policy"]} for s in sessions]})
+               "session_policies": [{"session_id": s["session_id"], **s["policy"]} for s in sessions]},
+               rows, add_days(*(s["cache_read_days"] for s in sessions)))
         return 0
 
     one = load_session(store, measure_live=not args.no_measure)
@@ -240,7 +296,7 @@ def main(argv=None):
             "recovery_requests": ledger.count(summary, "recovery"),
             "cache_nudges": ledger.count(summary, "cache_nudge"),
             "cache_nudges_accepted": ledger.count(summary, "cache_nudge_accepted")},
-           rows=one["rows"])
+           one["rows"], one["cache_read_days"], events=True)
     return 0
 
 
