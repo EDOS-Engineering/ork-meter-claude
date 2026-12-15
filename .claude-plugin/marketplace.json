@@ -13,8 +13,8 @@
       "source": {
         "source": "url",
         "url": "https://github.com/EDOS-Engineering/ork-meter-claude.git",
-        "ref": "v0.5.11",
-        "sha": "f2e346b0b6104e4aa84a3c6b823e1fee5fb8344c"
+        "ref": "v0.5.12",
+        "sha": "755daac099b0c8c74e2677a9c0f0913354d7cb39"
       },
       "description": "Connect once, then track token-counter metadata automatically in normal Claude Code sessions, and, with Ork Meter Plus, spend fewer tokens and see what you saved.",
       "category": "monitoring"
