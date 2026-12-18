@@ -166,7 +166,7 @@ class Context:
         replacement or silently present the surviving stage rows as complete.
         """
         rows = [row for row in self._pending_records if emitted or
-                (row.get("kind") in ledger.KINDS and ledger.KINDS[row["kind"]].counts == "count")]
+                (row.get("kind") in ledger.KINDS and ledger.KINDS[row["kind"]].counts != "bytes")]
         self._pending_records = []
         written = 0
         for index, row in enumerate(rows):

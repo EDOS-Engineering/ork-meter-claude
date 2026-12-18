@@ -33,7 +33,10 @@ model on that UTC day. The re-reads of the session's first day go on the file
 above; those of a later day go on ``<session_sha256>.<day>.json``, a row of
 its own whose kinds carry ``count: 0``, ``bytes_avoided: 0`` and
 ``est_tokens_avoided: 0`` (that day's trims stay on the first day's row, as
-before). The runtime of a release up to 0.5.11 decodes these files with
+before). The count-only kind ``turn_skipped`` carries the field too: the
+context a model call the polling runtime spared would have re-read
+(``ledger.realised_cache_reads``), summed from its ledger lines by the day
+each was written, so it only grows. The runtime of a release up to 0.5.11 decodes these files with
 unknown members refused, and refuses a kind counted 0 times, so a file with
 the field would stop that session's upload altogether. The field and the day
 files are therefore written only when ``runtime_reads_cache_reads``: the
@@ -342,6 +345,12 @@ def _published(target, key):
     return doc
 
 
+def _carries_reads(doc):
+    """Whether a published file holds a cache re-read figure."""
+    return doc is not None and any(isinstance(totals, dict) and _figure(totals.get(cache_reads.FIELD))
+                                   for totals in doc["kinds"].values())
+
+
 def _never_less(doc, before, reads):
     """``doc`` with no figure below what ``before`` (the file it replaces)
     published, and ``before``'s kinds kept. The re-reads field is kept only
@@ -403,6 +412,13 @@ def _publish_session(env, key, stores, plugin_version):
             for kind, n in kinds.items():
                 if _figure(n):
                     total[kind] = min(cache_reads.MAX_TOKENS, total.get(kind, 0) + n)
+    # A skipped model call's re-read is whole when its line is written
+    # (ledger.realised_cache_reads): it goes out in the same field, from the
+    # ledger itself, so no later prompt adds to it and no compaction resets it.
+    for day, kinds in ledger.realised_cache_reads(rows).items():
+        total = reads.setdefault(day, {})
+        for kind, n in kinds.items():
+            total[kind] = min(cache_reads.MAX_TOKENS, total.get(kind, 0) + n)
     if reads and not runtime_reads_cache_reads(env):
         reads = None   # kept in the session stores until the runtime reads them
     folder = os.path.join(directory, DIRECTORY)
@@ -412,7 +428,12 @@ def _publish_session(env, key, stores, plugin_version):
         before = _published(main, key)
         for name, doc in _documents(rows, key, plugin_version, reads, before and before["day"]).items():
             target = os.path.join(folder, name)
-            doc = _never_less(doc, before if target == main else _published(target, key), bool(reads))
+            was = before if target == main else _published(target, key)
+            # Re-reads already published stay when the stores no longer reach
+            # them (a store deleted from the temp directory), like every
+            # other figure, as long as the runtime still reads the field.
+            keep = bool(reads) or (_carries_reads(was) and runtime_reads_cache_reads(env))
+            doc = _never_less(doc, was, keep)
             if len(json.dumps(doc, sort_keys=True)) < MAX_FILE_BYTES:
                 wrote = _write(target, doc) or wrote
     return wrote

@@ -589,10 +589,19 @@ class NativeLifecycle(unittest.TestCase):
             self.assertNotIn("\u2026 [", delivered)
             stores = list(host.stores().values())
             self.assertEqual(len(stores), 1)
-            # Credited once, to the launch itself, as a trim of its real output.
-            self.assertEqual(rows_by_call(stores[0]), [("trim", "Bash", call_sha(identifier))])
+            # Credited to the launch itself, once each: as a trim of its real output, and as the
+            # model call its inline result spared (turn_skipped, hooks/polling-completion.py).
+            self.assertEqual(sorted(rows_by_call(stores[0])), [("trim", "Bash", call_sha(identifier)),
+                                                               ("turn_skipped", "Bash", call_sha(identifier))])
             rows = ledger.load(stores[0])
-            self.assertTrue(rows[0].get("native_text_boundary_reconciled"), rows[0])
+            trim = next(row for row in rows if row["kind"] == "trim")
+            self.assertTrue(trim.get("native_text_boundary_reconciled"), trim)
+            skipped = next(row for row in rows if row["kind"] == "turn_skipped")
+            self.assertEqual(skipped["source"], "launch")
+            self.assertGreaterEqual(skipped["waited_seconds"], 1, "the fixture runs for a second")
+            self.assertEqual((skipped["bytes_before"], skipped["bytes_after"], skipped["est_tokens_avoided"]), (0, 0, 0))
+            self.assertEqual(skipped["est_cache_read_tokens_avoided"], skipped["context_tokens"])
+            self.assertNotIn("subagent", skipped)
             self.assert_pinned(stores[0], rows)
             # The telemetry row of the owning PreToolUse run (hooks/lib/hook_telemetry.py).
             telemetry = [json.loads(line) for line in

@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "hooks/lib"))
 sys.path.insert(0, str(ROOT / "tests"))
 import entitled  # noqa: E402
 entitled.install()
+import plus_policy_sign  # noqa: E402
 import features
 import hook
 import ledger
@@ -181,6 +182,207 @@ class SessionPolicy(unittest.TestCase):
         self.assertEqual(rows[0]["reason"], "ValueError")
         self.assertEqual(rows[0]["session_id"], self.payload["session_id"])
         self.assertTrue(set(ledger.COMMON_FIELDS) <= set(rows[0]), set(ledger.COMMON_FIELDS) - set(rows[0]))
+
+    def release(self, version):
+        """The settings of hooks loaded from the plugin release ``version``: a
+        plugin root whose plugin.json says so, as Claude Code passes it."""
+        root = self.root / "plugins" / version
+        (root / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (root / ".claude-plugin/plugin.json").write_text(json.dumps({"name": "ork-meter", "version": version}))
+        return {"CLAUDE_PLUGIN_ROOT": str(root)}
+
+    def strays(self, ctx):
+        store = Path(ctx.store().path)
+        return sorted(item.name for item in store.iterdir() if item.name.endswith((".tmp", ".lock")))
+
+    def test_session_pinned_by_another_plugin_version_is_pinned_again_and_keeps_its_levers(self):
+        # A session outlives a plugin update: it resumes in a new Claude Code process, or
+        # /reload-plugins switches its hooks. Those hooks pin it again as a session start would.
+        before = dict(self.release("0.5.11"), ORK_METER_TRIM_BUDGET_BASH="32k")
+        first = self.context(before, "SessionStart")
+        path = Path(first.store().policy_path)
+        old = json.loads(path.read_text())
+        self.assertEqual(old["plugin_version"], "0.5.11")
+        after = dict(self.release("0.5.12"), ORK_METER_TRIM_BUDGET_BASH="64k")
+        current = self.context(after)
+        self.assertEqual(features.mode(current.env), "reduce")
+        self.assertTrue(features.enabled(current.env, "trim"))
+        new = json.loads(path.read_text())
+        started = dict(self.env, **after)
+        self.assertEqual(new, policy.snapshot(policy.pin_environment(started, self.payload), self.payload["session_id"]),
+                         "the pin a session started by this release would write")
+        self.assertEqual(new["plugin_version"], "0.5.12")
+        self.assertEqual(features.trim_budget(current.env, "Bash"), 64 * 1024)
+        self.assertEqual(current.session_policy_sha256, new["policy_sha256"])
+        self.assertEqual(current.policy_sha256, new["policy_sha256"])
+        self.assertNotEqual(new["policy_sha256"], old["policy_sha256"], "rows name the release that made them")
+        self.assertEqual(self.fallbacks(current), [])
+        self.assertFalse(Path(current.store().path, policy.FALLBACK_MARKER).exists())
+        self.assertEqual(self.strays(current), [])
+        # Once: from here on the new pin holds like any other.
+        saved = path.read_bytes()
+        later = self.context(dict(after, ORK_METER_TRIM_BUDGET_BASH="128k", ORK_METER_TRIM="off"))
+        self.assertEqual(features.trim_budget(later.env, "Bash"), 64 * 1024)
+        self.assertFalse(features.enabled(later.env, "trim"), "an opt-out still applies at once")
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_hooks_of_a_new_release_run_their_levers_in_a_session_pinned_before_the_update(self):
+        # Production path (hook.run): entitlement and signed policy, pin, circuit, handler.
+        # Until 0.5.13 the handler never ran again and the session listed only "audit".
+        calls = []
+        def run(release):
+            payload = dict(self.payload, hook_event_name="PostToolUse", tool_name="Bash")
+            support.run_hook(payload, lambda ctx: calls.append((release, ctx.policy_sha256)),
+                             env=dict(self.env, **self.release(release)), feature="trim")
+            return json.loads(Path(features.features_path(dict(self.env), self.payload["session_id"])).read_text())
+        flags = run("0.5.12")
+        self.assertEqual((flags["plugin_version"], "trim" in flags["features"]), ("0.5.12", True))
+        flags = run("0.5.13")
+        self.assertEqual([release for release, _ in calls], ["0.5.12", "0.5.13"], "the lever ran under both releases")
+        self.assertNotEqual(calls[0][1], calls[1][1])
+        self.assertEqual((flags["plugin_version"], "trim" in flags["features"]), ("0.5.13", True), flags)
+        store = session.Store.for_payload(self.payload)
+        self.assertEqual(json.loads(Path(store.policy_path).read_text())["plugin_version"], "0.5.13")
+        self.assertEqual([row for row in ledger.load(store) if row.get("kind") == "policy_fallback"], [])
+
+    def gated(self, release, data, env=None):
+        """``context`` as hook.run builds it: gated on the entitlement files in ``data``."""
+        live = features.gate(dict(self.env, CLAUDE_PLUGIN_DATA=str(data), **dict(self.release(release), **(env or {}))))
+        ctx = hook.Context(live, dict(self.payload), "PostToolUse", time.monotonic() + 5)
+        policy.bind(ctx)
+        return ctx
+
+    def signed_policy(self, budget):
+        """The contract's test policy with its own Bash budget, as the platform signs it."""
+        document = json.loads(json.dumps(plus_policy_sign.DEFAULT_POLICY))
+        document["tunables"]["trim.budget_bash"] = budget
+        return document
+
+    def test_pin_taken_again_records_the_signed_policy_and_entitlement_still_gates(self):
+        plus = entitled.write(str(self.root / "plus"), policy=self.signed_policy(20000))
+        first = self.gated("0.5.11", plus)
+        self.assertEqual(features.trim_budget(first.env, "Bash"), 20000)
+        entitled.write(plus, policy=self.signed_policy(24000))
+        self.assertEqual(features.trim_budget(self.gated("0.5.11", plus).env, "Bash"), 20000, "pinned for the session")
+        current = self.gated("0.5.12", plus)
+        self.assertTrue(features.enabled(current.env, "trim"))
+        self.assertEqual(features.trim_budget(current.env, "Bash"), 24000, "the signed policy in force now")
+        pin = json.loads(Path(current.store().policy_path).read_text())
+        self.assertEqual((pin["plugin_version"], pin["settings"]["ORK_METER_TRIM_BUDGET_BASH"]), ("0.5.12", "24000"))
+        # No entitlement: the pin is taken again all the same, and every lever stays off.
+        free = self.gated("0.5.13", self.root / "not-connected")
+        self.assertEqual(json.loads(Path(free.store().policy_path).read_text())["plugin_version"], "0.5.13")
+        self.assertEqual([lever for lever in features.ALL_FEATURES if features.enabled(free.env, lever)], [])
+        self.assertEqual(self.fallbacks(free), [])
+
+    def test_pin_taken_again_never_starts_capture_or_reduction_the_session_pinned_off(self):
+        for pinned, now, expected in (("shadow", "reduce", "off"), ("off", "reduce", "off"), ("reduce", "shadow", "off"),
+                                      ("shadow", "shadow", "shadow"), ("off", "off", "off")):
+            with self.subTest(pinned=pinned, now=now):
+                self.payload = {"session_id": "%s-%s-%s" % (pinned, now, self.root.name),
+                                "scratchpad_dir": str(self.root / (pinned + now))}
+                self.context(dict(self.release("0.5.11"), ORK_METER_MODE=pinned))
+                current = self.context(dict(self.release("0.5.12"), ORK_METER_MODE=now))
+                self.assertEqual(features.mode(current.env), expected)
+                pin = json.loads(Path(current.store().policy_path).read_text())
+                self.assertEqual((pin["plugin_version"], pin["settings"]["ORK_METER_MODE"]), ("0.5.12", expected))
+                self.assertEqual(features.mode(self.context(dict(self.release("0.5.12"), ORK_METER_MODE="reduce")).env),
+                                 "reduce" if expected == "reduce" else "off")
+                self.assertEqual(self.fallbacks(current), [])
+
+    def test_pin_of_another_plugin_version_that_fails_its_checks_still_passes_through(self):
+        def foreign(value):   # what the 0.5.11 hooks wrote, digest and all
+            return value
+        def tampered(value):
+            value["settings"]["ORK_METER_TRIM_BUDGET_BASH"] = "99999"
+        def other_session(value):
+            value["session_id"] = "someone-else"
+        def unsigned(value):
+            value["policy_sha256"] = ""
+        def claimed(value):   # a pin of this release relabelled, without its digest
+            value["plugin_version"] = "0.5.10"
+        def modeless(value):
+            del value["settings"]["ORK_METER_MODE"]
+            value["policy_sha256"] = policy.digest(value["plugin_version"], value["settings"])
+        def other_schema(value):
+            value["schema_version"] = policy.SCHEMA_VERSION + 1
+        def nameless(value):
+            value["plugin_version"] = ""
+            value["policy_sha256"] = policy.digest("", value["settings"])
+        cases = (tampered, other_session, unsigned, claimed, modeless, other_schema, nameless)
+        for index, damage in enumerate(cases):
+            with self.subTest(damage=damage.__name__):
+                self.payload = {"session_id": "bad-%d-%s" % (index, self.root.name), "scratchpad_dir": str(self.root / damage.__name__)}
+                first = self.context(self.release("0.5.11"))
+                path = Path(first.store().policy_path)
+                value = json.loads(path.read_text())
+                damage(value)
+                path.write_text(json.dumps(value))
+                raw = path.read_bytes()
+                current = self.context(self.release("0.5.12"))
+                self.assertEqual(features.mode(current.env), "off")
+                self.assertIsNone(current.policy_sha256)
+                self.assertEqual(path.read_bytes(), raw, "a pin that fails its checks is never replaced")
+                self.assertEqual([row["reason"] for row in self.fallbacks(current)], ["ValueError"])
+                self.context(self.release("0.5.12"))
+                self.assertEqual(len(self.fallbacks(current)), 1, "said once")
+        # Not this user's private file: the same refusal as for a pin of this release.
+        if hasattr(os, "getuid"):
+            self.payload = {"session_id": "open-" + self.root.name, "scratchpad_dir": str(self.root / "open")}
+            path = Path(self.context(self.release("0.5.11")).store().policy_path)
+            path.chmod(0o644)
+            current = self.context(self.release("0.5.12"))
+            self.assertEqual(features.mode(current.env), "off")
+            self.assertEqual(json.loads(path.read_text())["plugin_version"], "0.5.11")
+            self.assertEqual([row["reason"] for row in self.fallbacks(current)], ["PermissionError"])
+
+    def test_pin_is_not_taken_again_by_a_build_that_cannot_tell_its_version_or_may_not_write(self):
+        first = self.context(self.release("0.5.11"))
+        path = Path(first.store().policy_path)
+        raw = path.read_bytes()
+        unknown = self.context({"CLAUDE_PLUGIN_ROOT": str(self.root / "no-plugin-here")})
+        self.assertEqual(features.plugin_version(unknown.env), features.FALLBACK_VERSION)
+        self.assertEqual(features.mode(unknown.env), "off")
+        self.assertEqual(path.read_bytes(), raw)
+        # A reader that never writes a pin (initialize=False, policy.report) leaves it too.
+        after = dict(self.env, **self.release("0.5.12"))
+        self.assertEqual(features.mode(policy.resolve(first.store(), after, self.payload["session_id"])[0]), "off")
+        self.assertEqual(policy.report(first.store(), after)["status"], "unavailable")
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual([row["reason"] for row in self.fallbacks(first)], ["OtherVersion"])
+        # A write that fails falls back, and says so, rather than raising into the hook.
+        self.payload = {"session_id": "full-" + self.root.name, "scratchpad_dir": str(self.root / "full")}
+        first = self.context(self.release("0.5.11"))
+        with patch.object(session, "write_json", side_effect=OSError("disk full")):
+            current = self.context(self.release("0.5.12"))
+        self.assertEqual(features.mode(current.env), "off")
+        self.assertEqual([row["reason"] for row in self.fallbacks(current)], ["OSError"])
+        self.assertEqual(self.strays(current), [])
+
+    def test_command_capture_in_a_session_pinned_before_an_update_keeps_its_levers(self):
+        first = self.context(self.release("0.5.11"))
+        effective = policy.for_store(first.store(), dict(self.env, **self.release("0.5.12")))
+        self.assertEqual(features.mode(effective), "reduce")
+        self.assertEqual(json.loads(Path(first.store().policy_path).read_text())["plugin_version"], "0.5.12")
+        self.assertEqual(self.fallbacks(first), [])
+
+    def test_concurrent_hooks_of_a_new_release_take_one_pin(self):
+        first = self.context(self.release("0.5.11"))
+        path = Path(first.store().policy_path)
+        after = self.release("0.5.12")
+        candidates = (16, 20, 24, 28, 32, 36)
+        def run(value):
+            return self.context(dict(after, ORK_METER_TRIM_BUDGET_BASH="%dk" % value))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            contexts = list(pool.map(run, candidates))
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["plugin_version"], "0.5.12")
+        budget = int(saved["settings"]["ORK_METER_TRIM_BUDGET_BASH"])
+        self.assertIn(budget // 1024, candidates)
+        self.assertEqual({features.trim_budget(ctx.env, "Bash") for ctx in contexts}, {budget}, "every hook used the winner")
+        self.assertEqual({ctx.session_policy_sha256 for ctx in contexts}, {saved["policy_sha256"]})
+        self.assertEqual(self.fallbacks(first), [])
+        self.assertEqual(self.strays(first), [])
 
     def test_pin_missing_a_shared_switch_turns_its_whole_lever_family_off(self):
         first = self.context()

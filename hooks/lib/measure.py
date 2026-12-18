@@ -163,17 +163,21 @@ def context_tokens(path, deadline=None, lines=None):
     return None
 
 
-def last_turn(path, deadline=None, lines=None):
+def last_turn(path, deadline=None, lines=None, sidechain=False):
     """The last main-conversation assistant turn in the transcript tail:
-    ``{"tokens", "timestamp", "ttl_seconds"}``.
+    ``{"tokens", "timestamp", "ttl_seconds", "cached_tokens"}``.
 
-    ``tokens`` is its context size, as ``context_tokens``. ``timestamp`` is its
+    ``tokens`` is its context size, as ``context_tokens``. ``cached_tokens``
+    is the prefix its request left in the prompt cache: cache read + cache
+    creation (hooks/lib/polling_cache.py). ``timestamp`` is its
     time in epoch seconds. ``ttl_seconds`` is the prompt-cache lifetime the
     conversation was last written with: 3600 when the newest cache write in
     the tail used the 1-hour TTL, 300 when it used the 5-minute one, and 3600
     when the tail has no split (the longer lifetime holds fewer prompts).
     Sidechain (subagent) turns and Claude Code's ``<synthetic>`` rows are
-    skipped. A compaction after the last turn gives None: the context it
+    skipped, unless ``sidechain``: a subagent's own transcript
+    (``<session>/subagents/agent-<id>.jsonl``) holds only sidechain turns.
+    A compaction after the last turn gives None: the context it
     described is gone. Reads at most ``TAIL_BYTES`` (or uses ``lines``, as
     ``context_tokens``); returns None when nothing usable is found or the
     deadline passes. Never raises and never reads message content."""
@@ -200,7 +204,7 @@ def last_turn(path, deadline=None, lines=None):
             row = json.loads(raw)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain"):
+        if not isinstance(row, dict) or row.get("type") != "assistant" or (row.get("isSidechain") and not sidechain):
             continue
         message = row.get("message")
         usage = message.get("usage") if isinstance(message, dict) else None
@@ -214,7 +218,8 @@ def last_turn(path, deadline=None, lines=None):
                 when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
             except (AttributeError, TypeError, ValueError):
                 return None
-            turn = {"tokens": sum(usage[k] for k in USAGE_KEYS), "timestamp": when, "ttl_seconds": 3600}
+            turn = {"tokens": sum(usage[k] for k in USAGE_KEYS), "timestamp": when, "ttl_seconds": 3600,
+                    "cached_tokens": usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]}
         split = usage.get("cache_creation")
         if isinstance(split, dict):
             hour, five = split.get("ephemeral_1h_input_tokens"), split.get("ephemeral_5m_input_tokens")
@@ -223,6 +228,119 @@ def last_turn(path, deadline=None, lines=None):
             if type(five) is int and five > 0:
                 return dict(turn, ttl_seconds=300)
     return turn
+
+
+PROMPT_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def call_after(path, since, deadline=None, sidechain=False):
+    """The first model call written at or after ``since`` (epoch seconds) in
+    the transcript tail at ``path``: ``{"id", "timestamp", "cache_read_tokens",
+    "prompt_tokens"}``, each count the largest of the message's usage
+    snapshots (one line per content block).
+
+    Only a call the tail proves is the first qualifies: some earlier call must
+    be in the tail too, or the first call since may have been cut off. Rows are
+    those ``last_turn`` reads (``sidechain`` likewise). None when there is no
+    such call yet, it cannot be proved, the usage is not recognised, the file
+    is unreadable or the deadline passes. Never raises and never reads message
+    content."""
+    if type(since) not in (int, float):
+        return None
+    lines = tail_lines(path)
+    if lines is None:
+        return None
+    earlier, found = False, None
+    for raw in lines:
+        if deadline is not None and time.monotonic() > deadline:
+            return None
+        if b'"assistant"' not in raw or b'"usage"' not in raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "assistant" or (row.get("isSidechain") and not sidechain):
+            continue
+        message = row.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(usage, dict) or message.get("model") == "<synthetic>":
+            continue
+        mid = message.get("id") or row.get("requestId")
+        if found is not None:
+            if mid != found["id"]:
+                break   # the next call: the first one's snapshots are all read
+        else:
+            try:
+                when = datetime.datetime.fromisoformat(row.get("timestamp").replace("Z", "+00:00")).timestamp()
+            except (AttributeError, TypeError, ValueError):
+                return None
+            if when < since:
+                earlier = True
+                continue
+            if not earlier or not isinstance(mid, str) or not mid:
+                return None
+            found = {"id": mid, "timestamp": when, "cache_read_tokens": 0, "prompt_tokens": 0}
+        if any(type(usage.get(k)) is not int or usage[k] < 0 for k in PROMPT_KEYS):
+            return None
+        found["cache_read_tokens"] = max(found["cache_read_tokens"], usage["cache_read_input_tokens"])
+        found["prompt_tokens"] = max(found["prompt_tokens"], sum(usage[k] for k in PROMPT_KEYS))
+    return found
+
+
+def first_turn_since(path, since, deadline=None):
+    """The first main-conversation model call at or after ``since`` (epoch
+    seconds) in the transcript at ``path``: ``{"prompt_tokens", "timestamp"}``.
+
+    ``prompt_tokens`` is what that request sent: input + cache read + cache
+    creation, the largest of the message's usage snapshots (one line per
+    content block). The file is read from its start, since the call wanted is
+    the first of a conversation that has just begun (hooks/lib/cache_miss.py).
+    Sidechain turns and ``<synthetic>`` rows are skipped, as in ``last_turn``.
+    None when there is no such call yet, the usage is not recognised, the
+    file is unreadable or the deadline passes. Never raises and never reads
+    message content."""
+    if not isinstance(path, str) or not path or type(since) not in (int, float):
+        return None
+    found, identity = None, None
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                if deadline is not None and time.monotonic() > deadline:
+                    return None
+                if b'"assistant"' not in raw or b'"usage"' not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain"):
+                    continue
+                message = row.get("message")
+                usage = message.get("usage") if isinstance(message, dict) else None
+                if not isinstance(usage, dict) or message.get("model") == "<synthetic>":
+                    continue
+                mid = message.get("id") or row.get("requestId") or row.get("uuid")
+                if found is not None and mid != identity:
+                    break   # the next call: the first one's snapshots are all read
+                try:
+                    when = datetime.datetime.fromisoformat(row.get("timestamp").replace("Z", "+00:00")).timestamp()
+                except (AttributeError, TypeError, ValueError):
+                    if found is None:
+                        continue
+                    when = found["timestamp"]
+                if found is None and when < since:
+                    continue
+                if any(type(usage.get(k)) is not int or usage[k] < 0 for k in PROMPT_KEYS):
+                    return None
+                sent = sum(usage[k] for k in PROMPT_KEYS)
+                if found is None:
+                    found, identity = {"prompt_tokens": sent, "timestamp": when}, mid
+                else:
+                    found["prompt_tokens"] = max(found["prompt_tokens"], sent)
+    except OSError:
+        return None
+    return found
 
 
 def stale_idle(turn, tokens):

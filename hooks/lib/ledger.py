@@ -13,7 +13,7 @@ carries beyond the common ones. A line is built only by the constructor
 named for its kind below (``trimmed``, ``test_filtered``, ``deduped``, ``delta_delivered``,
 ``recovered``, ``read_guarded``, ``read_compacted``, ``loop``, ``agent``, ``cache_nudge``,
 ``cache_nudge_accepted``, ``context_nudge``, ``context_nudge_accepted``,
-``policy_fallback``, ``stale_guard``, ``stale_guard_continued``); a hook
+``policy_fallback``, ``stale_guard``, ``stale_guard_continued``, ``turn_skipped``); a hook
 hands the row to ``ctx.record`` (hooks/lib/hook.py), which ``stamp``s it
 with the time, the session id and, for a tool call, ``tool_call_sha256``
 (the SHA-256 of the payload's ``tool_use_id``, never the id itself) and
@@ -25,18 +25,37 @@ docs/token-optimization.md matches ``KINDS``.
 Token estimates use a 4-bytes-per-token heuristic. They are not produced by
 the model's tokenizer and are not billing figures. Field names say ``est``
 so that nothing downstream can mistake them for measurements.
+
+One kind is a *measured* event, neither of the two above:
+``cache_miss_prevented`` (its constructor has the same name) removed no
+bytes, and its figures are token counts the API reported, not a 4-bytes
+estimate. It has two sources. An expired context cleared before it was
+re-sent (hooks/lib/cache_miss.py) carries the difference of two contexts as
+``est_tokens_avoided``: tokens that left the conversation. A sleep the
+polling runtime bounded, after which the next model call read the
+conversation back from the prompt cache instead of writing it again
+(hooks/lib/polling_cache.py, ``lever`` ``polling_wait``), carries that
+call's cache read as ``est_cache_read_tokens_avoided`` and 0 as
+``est_tokens_avoided``: nothing left the context, so it must not be valued
+as a trimmed token (which the platforms price at the input or cache-write
+rate and, on Ork Meter Enterprise, multiply by later re-reads). It is
+counted with the events, so the byte and token totals stay what was kept out
+of tool output, and its tokens go out per kind with the rest
+(hooks/lib/savings_publish.py).
 """
 
 import collections
 import hashlib
 import json
 import os
+import re
 import time
 
 import measure
 import session
 
 BYTES_PER_TOKEN = 4
+_DAY_TS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")   # as ``stamp`` writes it
 
 # counts: "bytes" (a byte intervention) or "count" (a count-only event, zero bytes);
 # label: what the savings table prints for a byte kind, the event's name otherwise;
@@ -62,6 +81,13 @@ KINDS = {
                                  ("trim-session.py",),
                                  ("context_tokens", "nudged_session_id", "est_cache_write_usd_avoided"),
                                  ("est_cache_write_usd_avoided",)),
+    # "measured": zero bytes, and est_tokens_avoided from the API's own token counts (the docstring).
+    "cache_miss_prevented": Kind("measured", "prompt-cache miss prevented", "cache_miss_prevented",
+                                 ("cache-reads.py", "session-summary.py", "polling-completion.py"),
+                                 ("context_tokens", "next_context_tokens", "lever", "est_cache_read_tokens_avoided",
+                                  "ttl_seconds", "requested_sleep_seconds", "waited_seconds"),
+                                 ("est_cache_read_tokens_avoided", "ttl_seconds", "requested_sleep_seconds",
+                                  "waited_seconds")),
     "context_nudge": Kind("count", "context nudge shown", "context_nudge", ("context-nudge.py",), ("context_tokens",), ()),
     "context_nudge_accepted": Kind("count", "context nudge followed by /clear or /compact", "context_nudge_accepted",
                                    ("trim-session.py",), ("context_tokens", "nudged_session_id", "action"), ()),
@@ -73,10 +99,16 @@ KINDS = {
                                   ("stale-context.py",), ("context_tokens", "idle_minutes"), ()),
     "loop_warning": Kind("count", "loop guard warning", "loop", ("loop-guard.py",), ("failures",), ()),
     "loop_stop": Kind("count", "loop guard stop", "loop", ("loop-guard.py",), ("failures",), ()),
+    "turn_skipped": Kind("count", "model turn skipped by a completion wait", "turn_skipped", ("polling-completion.py",),
+                         ("source", "waited_seconds", "context_tokens", "est_cache_read_tokens_avoided",
+                          "requested_sleep_seconds"), ("requested_sleep_seconds",)),
 }
 ORDER = tuple(KINDS)
 COMMON_FIELDS = ("ts", "session_id", "tool", "kind", "reducer_version", "policy_version", "bytes_before", "bytes_after",
                  "est_tokens_before", "est_tokens_after", "est_tokens_avoided")
+# A count-only or measured kind may carry this: cache reads realised when the
+# line is written (``realised_cache_reads``).
+REALISED_FIELD = "est_cache_read_tokens_avoided"
 NOTE = ("estimated: ceil(bytes/4) over avoided tool-output bytes; "
         "not the model's tokenizer, not a billing figure; "
         "avoided fields are gross; net includes recorded byte differences and recovery")
@@ -193,6 +225,39 @@ def cache_nudge_accepted(context_tokens, nudged_session_id, est_cache_write_usd_
     return _row("SessionStart", "cache_nudge_accepted", 0, 0, fields)
 
 
+def cache_miss_prevented(context_tokens, next_context_tokens, lever, wait=None):
+    """A prompt-cache miss prevented (``cache_miss_prevented``). No bytes were
+    removed from anything.
+
+    Without ``wait``: a conversation whose prompt cache had expired was
+    cleared before any request re-sent it (hooks/lib/cache_miss.py).
+    ``context_tokens`` is the expired context, as the transcript's last turn
+    measured it; ``next_context_tokens`` is what the next conversation's first
+    request sent; ``lever`` is the lever that spoke first (``stale_guard`` or
+    ``cache_nudge``). ``est_tokens_avoided`` is their difference, never
+    negative: tokens that would have been written to the cache again.
+
+    With ``wait`` (``lever`` ``polling_wait``, hooks/lib/polling_cache.py):
+    the polling runtime bounded a sleep that would have outlasted the cache's
+    lifetime, and the next model call read ``context_tokens`` back from the
+    cache; ``next_context_tokens`` is all that call sent. The cache read is
+    ``est_cache_read_tokens_avoided``, and ``est_tokens_avoided`` is 0: the
+    context stayed in the conversation. ``wait`` holds ``ttl_seconds``,
+    ``requested_sleep_seconds`` and ``waited_seconds``, which stay local."""
+    before, sent = int(context_tokens), int(next_context_tokens)
+    if wait is not None:
+        tokens = max(0, before)
+        return _row("Bash", "cache_miss_prevented", 0, 0,
+                    {"context_tokens": tokens, "next_context_tokens": max(0, sent), "lever": "polling_wait",
+                     REALISED_FIELD: tokens, "ttl_seconds": int(wait["ttl_seconds"]),
+                     "requested_sleep_seconds": round(max(0.0, float(wait["requested_sleep_seconds"])), 3),
+                     "waited_seconds": round(max(0.0, float(wait["waited_seconds"])), 3)})
+    row = _row("SessionStart", "cache_miss_prevented", 0, 0,
+               {"context_tokens": before, "next_context_tokens": sent, "lever": str(lever)[:32]})
+    row["est_tokens_avoided"] = max(0, before - sent)
+    return row
+
+
 def context_nudge(context_tokens):
     """A context-hygiene nudge shown (``context_nudge``)."""
     return _row("UserPromptSubmit", "context_nudge", 0, 0, {"context_tokens": int(context_tokens)})
@@ -221,6 +286,49 @@ def context_nudge_accepted(context_tokens, nudged_session_id, action):
     (``context_nudge_accepted``). "Accepted" is inferred from timing."""
     return _row("SessionStart", "context_nudge_accepted", 0, 0,
                 {"context_tokens": int(context_tokens), "nudged_session_id": nudged_session_id, "action": action})
+
+
+def turn_skipped(tool, source, waited_seconds, context_tokens, requested_sleep_seconds=None):
+    """One model call the completion-aware polling runtime made unnecessary
+    (``turn_skipped``): a background launch whose result came back in the
+    launch's own tool result (``source`` "launch"), or a poll of an owned task
+    held past the wait the model asked for until the task had finished
+    (``source`` "poll"; ``tool`` is the poll's own, Bash or Read). Only a
+    settled wait builds one: the completion receipt was seen.
+
+    ``context_tokens`` is the conversation's context when it happened (the
+    last assistant message's usage, ``measure.context_tokens``), 0 when
+    unknown; the spared call would have read it again, mostly from the prompt
+    cache, so it is the line's ``est_cache_read_tokens_avoided``. Nothing was
+    removed from what the model saw: bytes and ``est_tokens_avoided`` are 0.
+    ``waited_seconds`` and ``requested_sleep_seconds`` (None when the model
+    asked for no sleep) stay local."""
+    tokens = max(0, int(context_tokens or 0))
+    fields = {"source": "launch" if source == "launch" else "poll",
+              "waited_seconds": round(max(0.0, float(waited_seconds)), 3),
+              "context_tokens": tokens, REALISED_FIELD: tokens}
+    if requested_sleep_seconds is not None:
+        fields["requested_sleep_seconds"] = round(max(0.0, float(requested_sleep_seconds)), 3)
+    return _row(tool, "turn_skipped", 0, 0, fields)
+
+
+def realised_cache_reads(rows):
+    """``{day: {kind: tokens}}``: the ``est_cache_read_tokens_avoided`` of the
+    lines of count-only and measured kinds that declare the field
+    (``turn_skipped``, ``cache_miss_prevented``), by the UTC day each was
+    written. Unlike the re-reads of a trim
+    (hooks/lib/cache_reads.py), such a figure is whole when its line is
+    written: no later prompt adds to it and no compaction takes it back."""
+    out = {}
+    for row in rows:
+        kind, tokens, ts = row.get("kind"), row.get(REALISED_FIELD), row.get("ts")
+        if (kind not in KINDS or KINDS[kind].counts not in ("count", "measured") or REALISED_FIELD not in KINDS[kind].fields
+                or type(tokens) is not int or tokens <= 0 or not isinstance(ts, str)
+                or not _DAY_TS.match(ts)):
+            continue
+        day = out.setdefault(ts[:10], {})
+        day[kind] = day.get(kind, 0) + tokens
+    return out
 
 
 def stamp(row, session_id, tool_use_id=None, agent_id=None):

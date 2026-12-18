@@ -9,7 +9,9 @@
 # clean_reply) keeps no additionalContext, so every note the old hook sent the model now stays
 # plugin-side: note-/delivery-/wait-*.json under the polling state directory, and the effects
 # column of the telemetry row (hooks/lib/hook_telemetry.py, docs/hook-telemetry.md). Bare sleeps
-# are no longer shortened and the ledger has no polling kinds.
+# are no longer shortened. The ledger gets one kind, turn_skipped: a model call a settled wait
+# spared (tests/polling_turn_skipped_regressions.py has every case; the end of this file drives
+# one poll and one launch through py.sh).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . tests/lib.sh
@@ -152,21 +154,74 @@ silent "unrelated command: native"
 run_raw polling-completion.py '{"hook_event_name": "PreToolUse", "tool_name": "Bash"'
 silent "malformed payload: nothing printed"
 
-# No ledger kinds for polling any more; the record is the telemetry stream (one start and one
-# finish row per hook run, hook-invocations.jsonl) with the scalar polling effects.
-pyexpr "telemetry: polling effects per invocation, nothing in the savings ledger" "
+# Nothing so far spared a model call: the first poll's wait was shorter than the sleep it replaced
+# (time saved, the same one call), the others never saw a receipt or found the task finished.
+pyexpr "ledger: no line for a shortened, unsettled or already-finished wait" "
 import glob, json
 rows = [json.loads(l) for p in glob.glob('$SCRATCH/ork-meter/savings.jsonl') for l in open(p) if l.strip()]
-assert not [r for r in rows if r['kind'].startswith('polling_')], rows
+assert rows == [], rows
+"
+
+# A model call spared is one turn_skipped line, with the context that call would have re-read
+# (the transcript's last assistant usage: 10 + 49000 + 950 + 40).
+printf '%s\n' '{"type": "assistant", "timestamp": "2026-12-18T10:00:00Z", "message": {"model": "a-model", "usage": {"input_tokens": 10, "cache_read_input_tokens": 49000, "cache_creation_input_tokens": 950, "output_tokens": 40}}}' > "$transcript"
+run_raw polling-completion.py "$(payload PostToolBatch batch2 '')"
+# A poll held past the sleep the model asked for, until the launch finished: its own poll would
+# have come back half a second in and been repeated.
+run_raw polling-completion.py "$(payload PreToolUse launch-c '{"command": "python3 job3.py > run3.log 2>&1", "run_in_background": true}')"
+assert "third launch: admitted" 'o["hookSpecificOutput"]["updatedInput"]["run_in_background"] is False'
+launched=$(OUT="$out" python3 -c 'import json, os; print(json.loads(os.environ["OUT"])["hookSpecificOutput"]["updatedInput"]["command"])')
+printf 'import time\ntime.sleep(3)\nprint("done")\n' > "$work/job3.py"
+(cd "$work" && bash -c "$launched" >/dev/null 2>&1) &
+run_raw polling-completion.py "$(payload PreToolUse poll5 '{"command": "sleep 0.5; tail -3 run3.log"}')"
+assert "poll held past its sleep: the read is kept" 'o["hookSpecificOutput"]["updatedInput"]["command"] == "tail -3 run3.log"'
+wait
+run_raw polling-completion.py "$(payload PostToolUse launch-c '{"command": "x", "run_in_background": true}' '{"stdout": "", "backgroundTaskId": "bg43"}')"
+silent "a launch Claude Code reports as a background task: not collected inline"
+# A background launch that ran in the foreground and finished there: its output is in its own result.
+run_raw polling-completion.py "$(payload PreToolUse launch-d '{"command": "python3 job4.py > run4.log 2>&1", "run_in_background": true}')"
+assert "fourth launch: admitted" 'o["hookSpecificOutput"]["updatedInput"]["run_in_background"] is False'
+launched=$(OUT="$out" python3 -c 'import json, os; print(json.loads(os.environ["OUT"])["hookSpecificOutput"]["updatedInput"]["command"])')
+printf 'print("done")\n' > "$work/job4.py"
+(cd "$work" && bash -c "$launched" >/dev/null 2>&1)
+run_raw polling-completion.py "$(payload PostToolUse launch-d '{"command": "x"}' '{"stdout": "", "stderr": ""}')"
+silent "launch collected inline: nothing printed"
+run_raw polling-completion.py "$(payload PostToolUse launch-d '{"command": "x"}' '{"stdout": "", "stderr": ""}')"
+silent "the same result again: nothing printed"
+pyexpr "ledger: one turn_skipped line per spared model call, published for the runtime with nothing local in it" "
+import glob, hashlib, json, os
+rows = [json.loads(l) for p in glob.glob('$SCRATCH/ork-meter/savings.jsonl') for l in open(p) if l.strip()]
+assert [(r['kind'], r['source'], r['context_tokens'], r['est_cache_read_tokens_avoided']) for r in rows] == \\
+       [('turn_skipped', 'poll', 50000, 50000), ('turn_skipped', 'launch', 50000, 50000)], rows
+poll, launch = rows
+assert poll['requested_sleep_seconds'] == 0.5 and 0.5 <= poll['waited_seconds'] < 60, poll
+assert 'requested_sleep_seconds' not in launch and 0 <= launch['waited_seconds'] < 60, launch
+assert all(r['bytes_before'] == r['bytes_after'] == r['est_tokens_avoided'] == 0 and r['tool'] == 'Bash' for r in rows)
+assert not any('run3.log' in json.dumps(r) or 'job' in json.dumps(r) for r in rows)
+path = os.path.join(os.environ['CLAUDE_PLUGIN_DATA'], 'savings', hashlib.sha256(b'poll-session').hexdigest() + '.json')
+doc = json.load(open(path))
+assert set(doc) == {'v', 'plugin_version', 'session_sha256', 'day', 'kinds'} and set(doc['kinds']) == {'turn_skipped'}, doc
+kind = doc['kinds']['turn_skipped']
+assert set(kind) <= {'count', 'bytes_avoided', 'est_tokens_avoided', 'est_cache_read_tokens_avoided'}, kind
+assert kind['count'] >= 1 and kind['bytes_avoided'] == kind['est_tokens_avoided'] == 0, kind
+assert kind.get('est_cache_read_tokens_avoided', 50000 * kind['count']) == 50000 * kind['count'], kind
+"
+
+# Everything else the runtime does is in the telemetry stream (one start and one finish row per
+# hook run, hook-invocations.jsonl) with the scalar polling effects.
+pyexpr "telemetry: polling effects per invocation" "
+import glob, json
 tele = [json.loads(l) for l in open('$SCRATCH/ork-meter/hook-invocations.jsonl') if l.strip()]
 done = [r for r in tele if r['hook'] == 'polling-completion.py' and r['phase'] == 'finished']
 assert done and all(r['schema'] == 'claude-hook-telemetry-v1' for r in done), tele[:2]
 emitted = [r for r in done if r['reason'] == 'reply-emitted']
-assert len(emitted) == 6, [r['reason'] for r in done]   # launch, poll1, launch-b, poll3, poll3b, poll4
+assert len(emitted) == 9, [r['reason'] for r in done]   # launch, poll1, launch-b, poll3, poll3b, poll4, launch-c, poll5, launch-d
 assert all(r['stdout_emitted'] and r['effects']['input_updated'] for r in emitted)
 polls = [r['effects'] for r in emitted if 'sleep_removed' in r['effects']]
-assert len(polls) == 4 and all(p['sleep_removed'] for p in polls), polls
-assert sorted(p['completion_known'] for p in polls) == [False, False, True, True], polls
+assert len(polls) == 5 and all(p['sleep_removed'] for p in polls), polls
+assert sorted(p['completion_known'] for p in polls) == [False, False, True, True, True], polls
+assert [bool(p.get('turn_skipped')) for p in polls] == [False, False, False, False, True], polls
+assert sum(bool(r['effects'].get('turn_skipped')) for r in done) == 2, 'the held poll and the launch collected inline'
 assert all(p['waited_seconds'] >= 0 for p in polls)
 assert not any('command' in json.dumps(r) or 'run.log' in json.dumps(r) for r in tele)
 "

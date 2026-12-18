@@ -208,8 +208,8 @@ import re, features
 text = open("docs/token-optimization.md").read()
 section = text.split("## Defaults and why", 1)[1].split("\n## ", 1)[0]
 rows = [l for l in section.splitlines() if l.startswith("| ") and "ORK_METER_" in l]
-# The polling lever left LEVERS (hooks/lib/features.py) before docs/token-optimization.md dropped its row.
-in_doc = set(re.findall(r"ORK_METER_[A-Z_]+", section)) - {"ORK_METER_POLLING"}
+# Completion-aware polling is no lever (d421a74): its row names the opt-out of trim, never ORK_METER_POLLING.
+in_doc = set(re.findall(r"ORK_METER_[A-Z_]+", section))
 in_code = set(n for s in features.OPT_OUTS.values() for n in s) | set(features.OPT_INS.values()) | set(t[0] for s in features.LEVERS.values() for t in s["tunables"].values())
 assert in_doc == in_code, (in_doc - in_code, in_code - in_doc)
 for lever, spec in features.LEVERS.items():
