@@ -36,14 +36,32 @@ same(ledger.agent("ork-meter:test-runner", {"status": "partial", "input_tokens":
      measured_cache_creation_input_tokens=0, measured_output_tokens=0, measured_assistant_messages=0))
 same(ledger.cache_nudge(182340, 1.1396), dict(common("SessionStart", "cache_nudge", 0, 0, 0, 0), context_tokens=182340, est_cache_write_usd=1.1396))
 same(ledger.cache_nudge(40000.0, None), dict(common("SessionStart", "cache_nudge", 0, 0, 0, 0), context_tokens=40000))
+# The one measured event: no bytes, and est_tokens_avoided is the difference of two measured contexts, never negative.
+same(ledger.cache_miss_prevented(184000.0, 18003, "stale_guard"), dict(common("SessionStart", "cache_miss_prevented", 0, 0, 0, 0),
+     est_tokens_avoided=165997, context_tokens=184000, next_context_tokens=18003, lever="stale_guard"))
+same(ledger.cache_miss_prevented(18003, 184000, "cache_nudge"), dict(common("SessionStart", "cache_miss_prevented", 0, 0, 0, 0),
+     context_tokens=18003, next_context_tokens=184000, lever="cache_nudge"))
+# A bounded wait: the next call'"'"'s cache read, as a cache read; nothing left the context, so no est_tokens_avoided.
+same(ledger.cache_miss_prevented(90500.0, 91200, "ignored", {"ttl_seconds": 300, "requested_sleep_seconds": 400, "waited_seconds": 12.54321}),
+     dict(common("Bash", "cache_miss_prevented", 0, 0, 0, 0), context_tokens=90500, next_context_tokens=91200, lever="polling_wait",
+          est_cache_read_tokens_avoided=90500, ttl_seconds=300, requested_sleep_seconds=400.0, waited_seconds=12.543))
 same(ledger.context_nudge(130000.0), dict(common("UserPromptSubmit", "context_nudge", 0, 0, 0, 0), context_tokens=130000))
 same(ledger.policy_fallback("ValueError"), dict(common("Policy", "policy_fallback", 0, 0, 0, 0), reason="ValueError"))
 same(ledger.stale_guard(262000.0, 730.9), dict(common("UserPromptSubmit", "stale_guard", 0, 0, 0, 0), context_tokens=262000, idle_minutes=730))
 same(ledger.stale_guard_continued(262000, 731), dict(common("UserPromptSubmit", "stale_guard_continued", 0, 0, 0, 0), context_tokens=262000, idle_minutes=731))
-# The polling_launch/polling_collect/polling_sleep kinds went with hooks/poll-collect.py: the
-# polling runtime (hooks/lib/polling_runtime.py) reports through hook telemetry, not the ledger.
+# The polling_launch/polling_collect/polling_sleep kinds went with hooks/poll-collect.py. The
+# polling runtime (hooks/lib/polling_runtime.py) records one thing: a model call a settled wait
+# spared (turn_skipped), with the context that call would have re-read. Everything else it does
+# stays in hook telemetry (tests/polling_turn_skipped_regressions.py has the settled/unsettled cases).
 assert not any(hasattr(ledger, n) for n in ("polling_launched", "polling_collected", "polling_shortened"))
 assert not any(k.startswith("polling_") for k in ledger.KINDS)
+same(ledger.turn_skipped("Read", "poll", 61.23456, 90550, 30), dict(common("Read", "turn_skipped", 0, 0, 0, 0), source="poll",
+     waited_seconds=61.235, context_tokens=90550, est_cache_read_tokens_avoided=90550, requested_sleep_seconds=30.0))
+same(ledger.turn_skipped("Bash", "launch", 12, 90550.0), dict(common("Bash", "turn_skipped", 0, 0, 0, 0), source="launch",
+     waited_seconds=12.0, context_tokens=90550, est_cache_read_tokens_avoided=90550))
+same(ledger.turn_skipped("Bash", "launch", 12, None), dict(common("Bash", "turn_skipped", 0, 0, 0, 0), source="launch",
+     waited_seconds=12.0, context_tokens=0, est_cache_read_tokens_avoided=0))
+assert [k for k, v in ledger.KINDS.items() if ledger.REALISED_FIELD in v.fields] == ["cache_miss_prevented", "turn_skipped"]
 same(ledger.context_nudge_accepted(130000, "s-1", "compact"), dict(common("SessionStart", "context_nudge_accepted", 0, 0, 0, 0),
      context_tokens=130000, nudged_session_id="s-1", action="compact"))
 same(ledger.cache_nudge(40000, 2), dict(common("SessionStart", "cache_nudge", 0, 0, 0, 0), context_tokens=40000, est_cache_write_usd=2.0))
@@ -73,9 +91,13 @@ samples = {"trimmed": [("Bash", 9, 1)], "test_filtered": [("Bash", 9, 1)], "dedu
            "read_guarded": [(9, 1, "h")], "read_compacted": [(9, 1, "h", 5)], "delta_delivered": [("Bash", 9, 1, 2)], "loop": [("Bash", 3, False), ("Bash", 3, True)],
            "agent": [("ork-meter:explore", {"status": "ok"}), ("ork-meter:explore", None)],
            "cache_nudge": [(40000, 1.0), (40000, None)], "cache_nudge_accepted": [(40000, "s", 1.0), (40000, "s", None)],
+           "cache_miss_prevented": [(184000, 18003, "stale_guard"), (61000, 18003, "cache_nudge"),
+                                    (90500, 91200, "polling_wait",
+                                     {"ttl_seconds": 300, "requested_sleep_seconds": 400, "waited_seconds": 12.5})],
            "context_nudge": [(130000,)], "context_nudge_accepted": [(130000, "s", "clear"), (190000, "s", "compact")],
            "policy_fallback": [("ValueError",)],
-           "stale_guard": [(262000, 730)], "stale_guard_continued": [(262000, 731.9)]}
+           "stale_guard": [(262000, 730)], "stale_guard_continued": [(262000, 731.9)],
+           "turn_skipped": [("Bash", "poll", 61.2, 90550, 30), ("Bash", "launch", 12, 90550)]}
 assert set(samples) == set(k.constructor for k in ledger.KINDS.values()), "a constructor without a sample here"
 built = {}
 for name, calls in samples.items():
@@ -92,10 +114,17 @@ for name, calls in samples.items():
         built.setdefault(row["kind"], set()).update(extra)
         if k.counts == "count":
             assert row["bytes_before"] == row["bytes_after"] == row["est_tokens_avoided"] == 0, row
+        if k.counts == "measured" and len(args) < 4:
+            assert row["bytes_before"] == row["bytes_after"] == 0 and row["est_tokens_avoided"] == args[0] - args[1] > 0, row
+            assert ledger.REALISED_FIELD not in row, row
+        if k.counts == "measured" and len(args) == 4:   # a bounded wait: a cache read, nothing left the context
+            assert row["bytes_before"] == row["bytes_after"] == row["est_tokens_avoided"] == 0, row
+            assert row[ledger.REALISED_FIELD] == args[0] and row["lever"] == "polling_wait", row
 for kind, k in ledger.KINDS.items():
-    assert k.counts in ("bytes", "count"), kind
+    assert k.counts in ("bytes", "count", "measured"), kind
     assert isinstance(k.label, str) and k.label and k.writers and set(k.optional) <= set(k.fields), kind
     assert built.get(kind) == set(k.fields), (kind, built.get(kind), k.fields)
+assert [kind for kind, k in ledger.KINDS.items() if k.counts == "measured"] == ["cache_miss_prevented"]
 # Nothing else in ledger.py builds a row: every function that calls _row is a declared constructor,
 # and every kind it names is in KINDS.
 tree = ast.parse(inspect.getsource(ledger))
@@ -336,7 +365,7 @@ def table():
         optional = ", ".join("`%s`" % f for f in k.optional)
         cell = "; ".join(p for p in (required, optional and "when known: " + optional) if p) or "none"
         lines.append("| `%s` | %s | %s | `ledger.%s` in %s | %s |" % (
-            name, {"bytes": "byte intervention", "count": "count-only event"}[k.counts], k.label,
+            name, {"bytes": "byte intervention", "count": "count-only event", "measured": "measured event"}[k.counts], k.label,
             k.constructor, ", ".join("`%s`" % (w if "/" in w else "hooks/" + w) for w in k.writers), cell))
     return lines
 doc = open("docs/token-optimization.md").read().splitlines()

@@ -8,15 +8,24 @@ Writes the session store's ``session-summary.json`` (0600): the ledger summary
 the transcript (hooks/lib/measure.py). SessionEnd hooks share a 1.5-second
 budget, so the scan stops after one second and says ``partial``;
 ``scripts/savings.py`` can finish it later.
+
+When the session ends because it is being cleared (reason ``clear``), it
+first hands on an expired context that was never re-sent, for the session
+that replaces it to measure (hooks/lib/cache_miss.py). A session that
+replaced a cleared one settles its measured saving here too, when its first
+model call reached the transcript after its Stop hooks had run, and so does
+a sleep the polling runtime bounded (hooks/lib/polling_cache.py).
 """
 
 import json
 import time
 
+import cache_miss
 import features
 import circuit
 import ledger
 import measure
+import polling_cache
 import retention
 import session
 
@@ -47,6 +56,31 @@ def build(payload, store, deadline, env=None):
 
 def handle(ctx):
     deadline = time.monotonic() + min(1.0, ctx.remaining())
+    if ctx.payload.get("reason") == "clear":
+        try:
+            # First: the session that replaces this one starts at once.
+            cache_miss.on_clear(ctx.env, ctx.payload, time.time(), time.monotonic() + min(0.3, ctx.remaining() / 3))
+        except Exception:
+            pass
+    try:
+        # A session that replaced a cleared one and ends now: its first model
+        # call may have reached the transcript only after its Stop hooks ran,
+        # and no later prompt will ask again (hooks/lib/cache_miss.py).
+        settled = cache_miss.settle(ctx.env, ctx.payload, time.monotonic() + min(0.3, ctx.remaining() / 3))
+        if settled:
+            ctx.record(ledger.cache_miss_prevented(settled["tokens"], settled["sent"], settled["lever"]))
+            ctx.commit_records(True)   # in the ledger before the totals below are published
+    except Exception:
+        pass
+    try:
+        # Likewise a sleep the polling runtime bounded whose next call was the
+        # session's last (hooks/lib/polling_cache.py).
+        for found in polling_cache.settle(ctx.store().path, ctx.payload, time.monotonic() + min(0.2, ctx.remaining() / 4)):
+            ctx.record(ledger.cache_miss_prevented(found["cache_read_tokens"], found["prompt_tokens"], "polling_wait",
+                                                   wait=found))
+        ctx.commit_records(True)
+    except Exception:
+        pass
     # Delta bases are full copies of tool output, useful only while the
     # conversation is live; a resumed session starts with none (reset on
     # SessionStart). Delete them first, whatever the lever setting.

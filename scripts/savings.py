@@ -58,7 +58,7 @@ def load_session(store, measure_live=True):
     if measured is None:
         measured = measure.unavailable("no transcript path recorded for this session yet")
     return {"session_id": info.get("session_id"), "rows": rows, "measured": measured,
-            "cache_read_days": cache_read_days(store),
+            "cache_read_days": add_days(cache_read_days(store), realised_days(rows)),
             "accounting_gaps": store.accounting_gaps(), "ledger_coverage": scan["status"],
             "ledger_read_issues": scan["issues"], "policy": policy.report(store, os.environ, rows)}
 
@@ -75,6 +75,13 @@ def cache_read_days(store):
             if tokens:
                 out[day] = tokens
     return out
+
+
+def realised_days(rows):
+    """``{day: tokens}``: the re-reads of the model calls the session was
+    spared outright (``ledger.realised_cache_reads``), which its ledger lines
+    carry themselves."""
+    return {day: sum(kinds.values()) for day, kinds in ledger.realised_cache_reads(rows).items()}
 
 
 def add_days(*days):
@@ -182,6 +189,32 @@ def print_value(rows):
         print("Estimated value: $%.2f in cache rewrites avoided (Claude Code's own estimate)." % usd)
 
 
+def print_not_resent(rows):
+    """Prompt-cache misses prevented, from token counts the API reported. A
+    conversation cleared after its prompt cache expired, and the tokens that
+    were therefore never sent again, beside the estimate and never added into
+    it. A sleep the polling runtime cut short, after which the next model call
+    read the conversation back from the cache instead of writing it again:
+    those cache reads are already among the cache re-reads above."""
+    cleared, kept = [0, 0], [0, 0]
+    for row in rows:
+        if row.get("kind") != "cache_miss_prevented":
+            continue
+        if row.get("lever") == "polling_wait":
+            tokens = row.get(ledger.REALISED_FIELD)
+            if type(tokens) is int and tokens > 0:
+                kept[0], kept[1] = kept[0] + 1, kept[1] + tokens
+        elif type(row.get("est_tokens_avoided")) is int and row["est_tokens_avoided"] > 0:
+            cleared[0], cleared[1] = cleared[0] + 1, cleared[1] + row["est_tokens_avoided"]
+    if cleared[0]:
+        print("Expired conversations cleared before being sent again: %d, %s tokens never re-sent "
+              "(measured from token usage, not estimated)." % (cleared[0], fmt(cleared[1])))
+    if kept[0]:
+        print("Long sleeps cut short inside the prompt cache's lifetime: %d; the next call read %s tokens from the "
+              "cache instead of writing them again (measured from token usage; among the cache re-reads above)."
+              % (kept[0], fmt(kept[1])))
+
+
 def print_recovered(summary):
     recovered = ledger.count(summary, "recovery")
     if recovered:
@@ -238,6 +271,7 @@ def render(as_json, title, summary, measured, fields, rows, cache_days, events=F
         print("Net estimate after recovered output: %s bytes, %g estimated tokens (bytes/4)." %
               (fmt(totals["net_bytes_avoided"]), totals["est_net_tokens_avoided"]))
     print_recovered(summary)
+    print_not_resent(rows)
     if events:
         print_value(rows)
     print_measured(measured)

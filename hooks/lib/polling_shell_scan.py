@@ -158,7 +158,7 @@ def scan(text, depth=0):
     return tokens, substitutions
 
 
-def classify(scanned, cwd=None, polling_loop=False):
+def classify(scanned, cwd=None, polling_loop=False, background=False):
     tokens, substitutions = scanned
     outputs = None
     if os.environ.get('ORK_EXPERIMENT_POLLING_CWD_OUTPUT_V1') == '1':
@@ -173,7 +173,7 @@ def classify(scanned, cwd=None, polling_loop=False):
         scope_root = current
     paths, changed_cwd, has_launcher = [], False, False
     for inner in substitutions:
-        _, _, child_launcher = classify(inner, cwd=cwd, polling_loop=polling_loop)
+        _, _, child_launcher = classify(inner, cwd=cwd, polling_loop=polling_loop, background=background)
         has_launcher |= child_launcher
     command = []
     require_tee = False
@@ -227,14 +227,21 @@ def classify(scanned, cwd=None, polling_loop=False):
                 workspace_command = (workspace is not None and
                                      workspace.local_command(raw_name, current, scope_root, prepared))
                 loop_command = polling_loop and name in ('sleep', 'grep', 'break', 'fi', 'done')
-                if (name not in EXECUTABLES and not loop_command and not workspace_command and
+                # A build or test run that ends by itself is a launcher only
+                # for a background launch: that is where owning it spares a
+                # model call. In the foreground it stays native, as before.
+                build_command = False
+                if background and name not in EXECUTABLES:
+                    import polling_build
+                    build_command = polling_build.finite(name, words)
+                if (name not in EXECUTABLES and not loop_command and not workspace_command and not build_command and
                         not (workspace is not None and name in workspace.PREPARATION)):
                     raise Unsupported('shell command')
                 if name == 'tee':
                     for word, static in words[1:]:
                         if static and not word.startswith('-') and not any(c in word for c in '*?['):
                             output_path(word)
-                has_launcher |= (name in LAUNCHERS or workspace_command or
+                has_launcher |= (name in LAUNCHERS or workspace_command or build_command or
                                  (polling_loop and name == 'curl') or
                                  (workspace is not None and name in workspace.INTERPRETERS))
                 changed_cwd |= name == 'cd'
@@ -269,13 +276,17 @@ def bash_binary():
     return shutil.which('bash')
 
 
-def admission(command, cwd):
+def admission(command, cwd, background=False):
+    """The output paths an admitted launch owns, or None when ``command`` is
+    left native. ``background`` (the launch asked for ``run_in_background``)
+    also admits the build and test runs of polling_build.py."""
     if not isinstance(command, str) or not 0 < len(command.encode()) <= 32768 or '\x00' in command:
         return None
     try:
         from polling_http import loop_origin
         paths, changed_cwd, has_launcher = classify(scan(command), cwd=cwd,
-                                                   polling_loop=loop_origin(command) is not None)
+                                                   polling_loop=loop_origin(command) is not None,
+                                                   background=background is True)
         if not has_launcher:
             return None
         binary = bash_binary()

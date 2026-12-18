@@ -20,7 +20,9 @@ to three lines:
   Claude Code sends it on ``resume`` and ``fork``).
 
 It logs nudges, and a ``clear`` or ``compact`` start soon after a nudge as
-accepted. Design: docs/token-optimization.md, "Cache-miss nudge" and
+accepted. A ``clear`` start also takes over what the session it replaces
+handed on: an expired context that was never re-sent, measured at this
+session's first model call (hooks/lib/cache_miss.py). Design: docs/token-optimization.md, "Cache-miss nudge" and
 "Savings line". The metering and connect lines stay in hooks/session-start.sh.
 
 At every SessionStart it publishes, within its time budget, every session on
@@ -44,6 +46,7 @@ appends every PostCompact hook's command text to the ``/compact`` result
 import os
 import time
 
+import cache_miss
 import cache_reads
 import features
 import hook
@@ -125,7 +128,8 @@ def nudge_accepted(ctx, now):
 CONTEXT_NUDGE_DIR = "context-nudges"
 # Every hook's per-session state (features.session_state_path), pruned at
 # startup once untouched for features.STATE_PRUNE_SECONDS.
-STATE_DIRS = (NUDGE_DIR, CONTEXT_NUDGE_DIR, features.STALE_GUARD_DIR, cache_reads.PENDING_DIR)
+STATE_DIRS = (NUDGE_DIR, CONTEXT_NUDGE_DIR, features.STALE_GUARD_DIR, cache_reads.PENDING_DIR,
+              cache_miss.STATE_DIR, cache_miss.HANDOFF_DIR)
 
 
 def context_nudge_accepted(ctx, now, source):
@@ -193,6 +197,12 @@ def handle(ctx):
             messages.append(ignored)
     if source == "clear":
         nudge_accepted(ctx, now)
+        try:
+            # An expired context the session before this clear never re-sent
+            # is measured at this one's first model call (hooks/lib/cache_miss.py).
+            cache_miss.on_start(env, payload, now)
+        except Exception:
+            pass
     if source in ("clear", "compact"):
         context_nudge_accepted(ctx, now, source)
     nudge = cache_nudge(ctx, now)
