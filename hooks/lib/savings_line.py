@@ -19,16 +19,17 @@ estimate. Built from local files alone, never the network:
   that is not one of ours (wrong shape, too large, a link) is skipped, as
   the runtime refuses it too, so the line counts what the dashboard counts;
 * the dashboard address: the https origin this computer is connected to, as
-  the runtime keeps it (``entitlement.read_connection``), the origin the
-  runtime's own session-start lines name.
+  the runtime keeps it (``entitlement.origins``). With several connections
+  (ork-meter#945) it is the first one that is sent anything: each has the
+  same savings from its own pairing on.
 
 Nothing is shown when the estimate is 0, when the account is not entitled
 or not connected (``features.status_line`` speaks then, or the runtime asks
 the person to connect), when the files can't be read in time, when
-``ORK_METER_SAVINGS_LINE`` is off (``features.savings_line_on``), or when this computer is configured for
-another origin than the one it is connected to, or its configured origin
-can't be read (``project_env.configured_origin``): the runtime's own line then
-says nothing is being sent, and a dashboard address would contradict it.
+``ORK_METER_SAVINGS_LINE`` is off (``features.savings_line_on``), or when the administrator allows none of
+the connected origins, or what they allow can't be read
+(``project_env.allowed_origins``): the runtime's own line then says nothing is
+being sent, and a dashboard address would contradict it.
 Bounded by a deadline; never raises.
 """
 
@@ -115,21 +116,13 @@ def totals(env, now, deadline, monotonic):
     return tokens, sessions
 
 
-def dashboard(env, payload=None):
-    """The dashboard address (``<origin>/``) of the origin this computer is
-    connected to, or None when there is none, it can't be read, or this
-    computer is configured for another origin (or one that can't be read)."""
-    data = entitlement.data_dir(env)
-    if data is None:
-        return None
-    try:
-        _reference, origin = entitlement.read_connection(os.path.join(data, entitlement.CONNECTION_FILE))
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        return None
-    configured = project_env.configured_origin(env, payload)
-    if configured is not None and configured != origin:
-        return None
-    return origin + "/"
+def dashboard(env):
+    """The dashboard address (``<origin>/``) of the first connected origin
+    the administrator allows, or None when there is none or it can't be
+    read."""
+    value = project_env.allowed_origins()
+    allowed = None if value is None else project_env.origin_list(value) or []
+    return next((origin + "/" for origin in entitlement.origins(env) if allowed is None or origin in allowed), None)
 
 
 def line(env, now, deadline, monotonic, payload=None):
@@ -139,7 +132,7 @@ def line(env, now, deadline, monotonic, payload=None):
             return None
         if features.status_line(env) is not None:
             return None   # savings are off in this session: that line says so
-        address = dashboard(env, payload)
+        address = dashboard(env)
         if address is None:
             return None
         figures = totals(env, now, deadline, monotonic)

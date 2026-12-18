@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -102,10 +103,12 @@ class Pairing(unittest.TestCase):
         proxies.start()
         self.addCleanup(proxies.stop)
         # The developer's own managed or user settings never decide a test.
-        self.configured = None
-        origin = patch.object(self.pairing.project_env, "configured_origin", lambda env, payload=None: self.configured)
-        origin.start()
-        self.addCleanup(origin.stop)
+        self.allowed = self.preferred = None
+        for name, read in (("allowed_origins", lambda: self.allowed),
+                           ("preferred_origin", lambda env, payload=None: self.preferred)):
+            setting = patch.object(self.pairing.project_env, name, read)
+            setting.start()
+            self.addCleanup(setting.stop)
 
     def run_script(self, *argv):
         out = []
@@ -132,37 +135,94 @@ class Pairing(unittest.TestCase):
 
     # --- where a new pairing starts, and what starts it ------------------------
 
-    def test_a_configured_origin_is_where_connect_starts(self):
-        self.configured = "https://ome.example-customer.com"
-        with self.runtime_answer({"state": "setup_started"}) as run:
-            code, _ = self.run_script("connect")
+    ENTERPRISE, OTHER = "https://ome.example-customer.com", "https://second.example-customer.com"
+    PUBLIC = "https://orkmeter.com"
+
+    def connected_to(self, *origins):
+        """Write what the runtime keeps of a connected set."""
+        keys = []
+        for number, origin in enumerate(origins):
+            directory = self.data
+            if number:
+                keys.append(self.pairing.entitlement.connection_key(origin))
+                directory = self.data / "connections" / keys[-1]
+                directory.mkdir(parents=True, mode=0o700)
+            written = {directory / "connection.json": {"reference": "%032x" % (number + 1), "origin": origin}}
+            if keys:
+                written[self.data / "connections" / "index.json"] = {"v": 1, "keys": keys}
+            for path, value in written.items():
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+
+    def selector(self, *argv):
+        """What connect gives the runtime, or the refusal when it starts none."""
+        with self.runtime_answer({"state": "setup_opened"}) as run:
+            code, answer = self.run_script("connect", *argv)
+        if not run.called:
+            self.assertEqual(code, 1)
+            return answer["state"], answer["message"]
         self.assertEqual(code, 0)
-        self.assertEqual(run.call_args.args[0][2:],
-                         ["--plugin-data", str(self.data), "connect", "--origin", "https://ome.example-customer.com"])
+        command = run.call_args.args[0]
+        self.assertEqual(command[2:5], ["--plugin-data", str(self.data), "connect"])
+        return command[5:]
 
-    def test_a_configured_origin_refuses_another_environment_before_the_runtime_starts(self):
-        self.configured = "https://ome.example-customer.com"
-        with self.runtime_answer({"state": "setup_started"}) as run:
-            code, answer = self.run_script("connect", "--environment", "dev")
-        self.assertEqual((code, answer["state"]), (1, "origin_conflict"))
-        self.assertIn("https://ome.example-customer.com", answer["message"])
-        run.assert_not_called()
+    def test_where_a_new_pairing_starts(self):
+        production, dev = ["--environment", "production"], ["--environment", "dev"]
+        enterprise, other = ["--origin", self.ENTERPRISE], ["--origin", self.OTHER]
+        both = self.ENTERPRISE + ", " + self.OTHER
+        for name, allowed, preferred, connected, argv, expected in (
+                ("nothing set", None, None, (), (), production),
+                ("nothing set, dev named", None, None, (), ("--environment", "dev"), dev),
+                ("nothing set, an origin named", None, None, (), enterprise, enterprise),
+                ("the person's own setting", None, self.ENTERPRISE, (), (), enterprise),
+                ("what the person names wins over their setting", None, self.ENTERPRISE, (), production, production),
+                ("the administrator's one origin", self.ENTERPRISE, None, (), (), enterprise),
+                ("the administrator's first", both, None, (), (), enterprise),
+                ("the administrator's next one", both, None, (self.ENTERPRISE,), (), other),
+                ("all of them are connected", both, None, (self.ENTERPRISE, self.OTHER), (), enterprise),
+                ("a named one of theirs", both, None, (), other, other),
+                ("the person's choice among theirs", both, self.OTHER, (), (), other),
+                ("the person's choice is not among theirs", both, self.PUBLIC, (), (), enterprise),
+                ("theirs includes production", self.PUBLIC + "," + self.ENTERPRISE, None, (), production, production)):
+            with self.subTest(name):
+                shutil.rmtree(self.data)
+                self.data.mkdir()
+                self.allowed, self.preferred = allowed, preferred
+                self.connected_to(*connected)
+                self.assertEqual(self.selector(*argv), expected)
 
-    def test_a_setting_that_cannot_be_read_goes_to_the_runtime_which_refuses_it(self):
-        # The runtime decides what an acceptable origin is; this script never falls back to production.
-        self.configured = self.pairing.project_env.ORIGIN_UNREADABLE
-        with self.runtime_answer("", returncode=2) as run:
-            self.pairing.main(["--plugin-data", str(self.data), "connect"])
-        self.assertEqual(run.call_args.args[0][-2:], ["--origin", "unreadable"])
+    def test_what_is_refused_before_the_runtime_starts(self):
+        for name, allowed, preferred, argv, state, said in (
+                ("not one of the administrator's", self.ENTERPRISE, None, ("--environment", "dev"), "origin_conflict", self.ENTERPRISE),
+                ("production is not either", self.ENTERPRISE, None, ("--environment", "production"), "origin_conflict", self.PUBLIC),
+                ("nor a named one", self.ENTERPRISE, None, ("--origin", self.OTHER), "origin_conflict", self.OTHER),
+                ("their setting cannot be read", self.pairing.project_env.ORIGIN_UNREADABLE, None, (), "origin_conflict", "administrator"),
+                ("their list has a mistake", self.ENTERPRISE + ",http://x.example.com", None, ("--origin", self.ENTERPRISE), "origin_conflict", "administrator"),
+                ("a named one that is not an exact origin", None, None, ("--origin", "https://ome.example.com/path"), "invalid_destination", "exact https origin"),
+                ("the person's own is not one", None, "ome.example.com", (), "invalid_destination", "ORK_METER_PLUGIN_ORIGIN")):
+            with self.subTest(name):
+                self.allowed, self.preferred = allowed, preferred
+                got = self.selector(*argv)
+                self.assertEqual(got[0], state)
+                self.assertIn(said, got[1])
 
-    def test_configured_origin_prints_the_value_or_nothing(self):
-        for configured, expected in ((None, ""), ("https://ome.example-customer.com", "https://ome.example-customer.com\n")):
-            self.configured = configured
-            out = []
-            with patch.object(self.pairing.sys, "stdout") as stdout:
-                stdout.write.side_effect = out.append
-                self.assertEqual(self.pairing.main(["configured-origin"]), 0)
-            self.assertEqual("".join(out), expected)
+    def test_configured_origin_prints_the_rule_and_the_start(self):
+        both = self.ENTERPRISE + ",  " + self.OTHER
+        for allowed, preferred, expected in (
+                (None, None, "\n\n"), (None, self.ENTERPRISE, "\n" + self.ENTERPRISE + "\n"),
+                (None, "nonsense", "\n-\n"),
+                (self.ENTERPRISE, None, self.ENTERPRISE + "\n" + self.ENTERPRISE + "\n"),
+                (both, self.OTHER, self.ENTERPRISE + ", " + self.OTHER + "\n" + self.OTHER + "\n"),
+                # The runtime records it as a rule it cannot read; nothing is started.
+                (self.pairing.project_env.ORIGIN_UNREADABLE, self.ENTERPRISE, "unreadable\n-\n"),
+                ("http://x.example.com\nhttps://y.example.com", None, "http://x.example.com https://y.example.com\n-\n")):
+            with self.subTest(allowed=allowed, preferred=preferred):
+                self.allowed, self.preferred = allowed, preferred
+                out = []
+                with patch.object(self.pairing.sys, "stdout") as stdout:
+                    stdout.write.side_effect = out.append
+                    self.assertEqual(self.pairing.main(["--plugin-data", str(self.data), "configured-origin"]), 0)
+                self.assertEqual("".join(out), expected)
 
     def test_bash_is_started_by_absolute_path_and_never_from_the_working_directory(self):
         # Started by bare name, Windows looks in the working directory first: the project's (#404).

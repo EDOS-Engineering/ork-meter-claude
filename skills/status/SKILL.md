@@ -1,6 +1,6 @@
 ---
 name: status
-description: Check the saved connection, automatic receiver and hosted token-export receipts. No reference ID is needed.
+description: Check the saved connections, automatic receiver and hosted token-export receipts. No reference ID is needed.
 disable-model-invocation: true
 allowed-tools: Bash(bash "${CLAUDE_PLUGIN_ROOT}/scripts/runtime.sh" --plugin-data "${CLAUDE_PLUGIN_DATA}" status)
 ---
@@ -13,7 +13,7 @@ Run:
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/runtime.sh" --plugin-data "${CLAUDE_PLUGIN_DATA}" status
 ```
 
-The runtime remembers the connection. Never ask for a reference, inspect the
+The runtime remembers every connection. Never ask for a reference, inspect the
 credential store or read private settings. This command does not start capture,
 change configuration, retry delivery or initiate pairing.
 
@@ -46,9 +46,26 @@ present:
   `observed_rejected`: events refused for at least a day while others were
   accepted, kept locally and still re-sent every 12 hours, but not counted
   until accepted.
+- `destination` and `organization`: the server, and the organization EDOS
+  attested an Enterprise deployment for.
 - `observed_delivery`: `held` while Ork Meter rejects every event (nothing is
   dropped; delivery retries with growing pauses), `parked` once delivery
   stopped because the credential was refused.
+
+With several servers, `connections` lists every connection in the order of
+pairing, each with the fields above for itself; the top-level fields are the
+first one's. Report each by its `destination`, one line when it is healthy and
+its own `next_step` when it is not: a server that fails stops only its own
+delivery. Each also has:
+
+- `savings_upload`: its `state` says whether that server is being sent what Ork
+  Meter saved: `none_yet`, `uploading`, `retrying`, `refused` or `unavailable`
+  (with `last_acknowledged` when there was one).
+- `policy`: `entitled`, `not_entitled`, or `unverified` when no current lever
+  policy signed for that server is on file.
+- `governs`: whether this connection's policy decides which savings are on.
+  Enterprise connections decide when there is one; a saving runs only if every
+  connection that governs turns it on.
 
 States:
 
@@ -68,12 +85,21 @@ States:
   date; `authorization_expired`: the credential expired and usage is no
   longer sent. Reconnecting (`/ork-meter:disconnect`, then
   `/ork-meter:connect`) issues a new one.
+- `origin_conflict`: the administrator does not allow this connection's
+  destination, their setting cannot be read, or the deployment has no current
+  attestation. Nothing is sent to it meanwhile, and what is recorded while it
+  is not allowed is never sent to it later. Never suggest changing the setting
+  to get past it.
+- `connection_damaged`: the saved data of the first connection is damaged, and
+  nothing is captured for any server until it is removed or replaced, as
+  `next_step` says. The other connections are kept.
+- `paused`: an added connection that waits until the first one is back.
 - `connection_unverified`: the OS credential store is locked or unreadable,
   or Ork Meter's receipt did not match the authorization stored on this
   computer.
 
 Before suggesting `/ork-meter:disconnect`, say plainly that disconnecting
-deletes any observed usage still waiting on this computer
+deletes any observed usage still waiting on this computer for that server
 (`observed_pending`, `observed_set_aside` and `observed_rejected`), which can
 then never be sent; `next_step` gives the count when there is one.
 

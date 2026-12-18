@@ -6,10 +6,10 @@ the savings line at session start (hooks/lib/savings_line.py).
   still drops everything Claude would read;
 * on startup and resume, with savings on, trim-session shows what Ork Meter
   saved over the last 7 days from the files in ``$CLAUDE_PLUGIN_DATA/savings``
-  and the dashboard of the origin this computer is connected to; nothing at
-  0, unentitled, not connected, unreadable, on clear or compact, with
-  ``ORK_METER_SAVINGS_LINE=off``, or when another origin is configured; and
-  never a network call.
+  and the dashboard of the first connected origin the administrator allows;
+  nothing at 0, unentitled, not connected, unreadable, on clear or compact,
+  with ``ORK_METER_SAVINGS_LINE=off``, or when none is allowed; and never a
+  network call.
 
 The system temp directories (``session._temp_bases``) and managed settings
 are replaced, so no real session or setting is read.
@@ -195,17 +195,33 @@ class SavingsLine(unittest.TestCase):
                          {"systemMessage": "Ork Meter savings are off in this session (ORK_METER_MODE=off)."})
         self.assertIsNone(self.line({"ORK_METER_MODE": "off"}))
 
-    def test_another_configured_origin_shows_nothing_the_same_one_shows_the_line(self):
-        settings = self.home / ".claude" / "settings.json"
-        settings.write_text(json.dumps({"env": {project_env.ORIGIN: "https://ome.example-customer.com"}}))
-        project_env._cache.clear()
-        self.assertIsNone(self.line(), "the runtime says nothing is being sent: no dashboard")
-        settings.write_text(json.dumps({"env": {project_env.ORIGIN: plus_policy_sign.ORIGIN}}))
-        project_env._cache.clear()
-        self.assertEqual(self.line(), LINE)
-        settings.write_text(json.dumps({"env": {project_env.ORIGIN: ["not text"]}}))
-        project_env._cache.clear()
-        self.assertIsNone(self.line(), "a configured origin that can't be read: nothing is being sent")
+    def test_the_dashboard_is_the_first_connection_the_administrator_allows(self):
+        second, third = "https://ome.example-customer.com", "https://orkmeter.com"
+        line = LINE.replace(plus_policy_sign.ORIGIN, "%s")
+        own = self.home / ".claude" / "settings.json"
+        own.write_text(json.dumps({"env": {project_env.ORIGIN: second}}))
+        self.assertEqual(self.line(), LINE, "the person's own setting stops no connection")
+        rule = self.root / "managed-settings.json"
+        with patch.object(project_env, "managed_files", lambda: [str(rule)]):
+            def allow(value):
+                rule.write_text(json.dumps({"env": {} if value is None else {project_env.ORIGIN: value}}))
+                project_env._cache.clear()
+                return self.line()
+            self.assertEqual(allow(plus_policy_sign.ORIGIN), LINE)
+            self.assertIsNone(allow(second), "nothing is sent: no dashboard")
+            self.assertIsNone(allow(["not text"]), "a rule that can't be read: nothing is sent")
+            keys = [entitlement.connection_key(origin) for origin in (second, third)]
+            for key, origin in zip(keys, (second, third)):
+                directory = self.data / "connections" / key
+                directory.mkdir(parents=True, mode=0o700)
+                (directory / "connection.json").write_text(json.dumps({"reference": key, "origin": origin}))
+                (directory / "connection.json").chmod(0o600)
+            (self.data / "connections" / "index.json").write_text(json.dumps({"v": 1, "keys": keys}))
+            (self.data / "connections" / "index.json").chmod(0o600)
+            self.assertEqual(allow(None), LINE)
+            self.assertEqual(allow(third + "," + second), line % second)
+            self.assertEqual(allow(third), line % third)
+            self.assertIsNone(allow("https://another.example.com"))
 
     def test_no_network(self):
         def refuse(*_args, **_kwargs):
