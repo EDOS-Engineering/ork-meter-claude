@@ -66,7 +66,7 @@ cat > "$origin_fixture/hooks/py.sh" <<'SCRIPT'
 #!/usr/bin/env bash
 [ "$1" = --script ] && [ "$2" = scripts/pairing.py ] && [ "$3" = configured-origin ] || exit 9
 [ -z "${TEST_PY_FAILS:-}" ] || exit 1
-[ -z "${TEST_CONFIGURED_ORIGIN:-}" ] || printf '%s\n' "$TEST_CONFIGURED_ORIGIN"
+printf '%s\r\n%s\r\n' "${TEST_CONFIGURED_ORIGIN:-}" "${TEST_START_ORIGIN:-}" # as a Windows Python ends its lines
 SCRIPT
 cat > "$origin_fixture/scripts/runtime.sh" <<'SCRIPT'
 #!/usr/bin/env bash
@@ -94,7 +94,11 @@ start_with_origin() { # [VAR=value ...]: runs the hook; sets $output and $args
 start_with_origin
 expect "nothing configured: the runtime is told nothing" "$args" "--if-installed session-start"
 start_with_origin TEST_CONFIGURED_ORIGIN=https://ome.example-customer.com
-expect "a configured origin goes to the runtime" "$args" "--if-installed session-start --configured-origin https://ome.example-customer.com"
+expect "the administrator's origin goes to the runtime" "$args" "--if-installed session-start --configured-origin https://ome.example-customer.com"
+start_with_origin "TEST_CONFIGURED_ORIGIN=https://ome.example-customer.com, https://orkmeter.com"
+expect "so does a list" "$args" "--if-installed session-start --configured-origin https://ome.example-customer.com, https://orkmeter.com"
+start_with_origin TEST_START_ORIGIN=https://ome.example-customer.com
+expect "the person's own setting does not: it stops no connection" "$args" "--if-installed session-start"
 expect "and a session with no conflict stays silent" "$output" ""
 start_with_origin TEST_PY_FAILS=1
 expect "the setting could not be determined and none was in force: nothing is said" "$args" "--if-installed session-start"
@@ -278,13 +282,14 @@ unset ORK_METER_AUTO_CONNECT
 first="$tmp/first run"
 mkdir -p "$first/hooks" "$first/scripts"
 cp "$source_hook" "$first/hooks/session-start.sh"
-# The configured origin, as scripts/pairing.py configured-origin prints it:
-# the contents of $tmp/configured-origin, none when it is absent; a failure
+# What scripts/pairing.py configured-origin prints (the administrator's rule,
+# then where a first pairing starts): the contents of $tmp/configured-origin,
+# two empty lines when it is absent; a failure
 # (settings unreadable) while $tmp/configured-origin-fails exists.
 cat > "$first/hooks/py.sh" <<SCRIPT
 #!/usr/bin/env bash
 [ ! -e "$tmp/configured-origin-fails" ] || exit 1
-[ ! -e "$tmp/configured-origin" ] || cat "$tmp/configured-origin"
+if [ -e "$tmp/configured-origin" ]; then cat "$tmp/configured-origin"; else printf '\n\n'; fi
 SCRIPT
 # How the stub connect answers ($tmp/connect.mode): opened (default), refused,
 # slow (opened, after 4 s, longer than the hook waits).
@@ -418,9 +423,15 @@ case "$(uname -s)-$(uname -r)" in
     expect "Linux with Wayland: opening" "$(desktop -u DISPLAY WAYLAND_DISPLAY=wayland-0 first_hook "$data")" "$opened" ;;
 esac
 
-# A configured origin: connect starts there, never at production.
+# No first pairing can start (an unusable setting): nothing is opened.
 : > "$tmp/connect.log"
-printf '%s\n' https://ome.example-customer.com > "$tmp/configured-origin"
+printf 'unreadable\n-\n' > "$tmp/configured-origin"
+expect "unusable setting: nothing said" "$(desktop first_hook "$tmp/first unusable")" ""
+sleep 0.2
+expect "unusable setting: no connect" "$(launches)" 0
+
+# A configured origin: connect starts there, never at production.
+printf '%s\n' '' https://ome.example-customer.com > "$tmp/configured-origin"
 data="$tmp/first configured"
 expect "configured origin: opening once connect opened the page" "$(desktop first_hook "$data")" "$opened"
 check "configured origin: connect started" wait_launches 1

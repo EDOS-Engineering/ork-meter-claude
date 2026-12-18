@@ -51,12 +51,28 @@ each bound to that origin. No compiled key signs for an enterprise origin, and
 there is no unsigned legacy answer for one. Without a current attestation the
 connection is not entitled. Entitlement there comes from the organization, so
 nothing shown for it mentions Plus or billing.
+
+Several connections (ork-meter#945). The files above are the first
+connection's. Every further one has the same files in its own
+``$CLAUDE_PLUGIN_DATA/connections/<key>/``, and ``connections/index.json``
+lists the keys in the order of pairing. Each envelope is verified as above,
+with the keys of its own origin only; then one rule decides (ork-meter
+docs/plus-policy.md, "Several connections"):
+
+* a connection that is not entitled, or whose envelope does not verify, has
+  no vote;
+* if any enterprise connection has a vote, only the enterprise ones decide;
+* a lever is on only if every deciding connection's policy turns it on;
+* everything else in the policy document, the tunables included, is taken
+  whole from the first deciding connection.
 """
 
 import calendar
 import datetime
+import hashlib
 import json
 import os
+import re
 import time
 
 import deployment_attestation
@@ -68,6 +84,9 @@ FILE_NAME = "entitlement.json"
 POLICY_FILE = "plus-policy.json"
 CONNECTION_FILE = "connection.json"
 ATTESTATION_DIR = "attestations"
+ADDED_DIR = "connections"
+ORDER_FILE = "index.json"
+MAX_CONNECTIONS = 8
 PLUGIN = "claude-code"
 MAX_BYTES = 1024
 CONNECTION_MAX_BYTES = 1024
@@ -195,26 +214,72 @@ def policy_keys(directory, origin, now):
 
 
 def verify(env, now):
-    """The verified envelope (``plus_policy.verify``) for this pairing, or raise."""
+    """The verified envelope (``plus_policy.verify``) for the first
+    connection's pairing, or raise."""
     directory = data_dir(env)
     if directory is None:
         raise ValueError("no plugin data directory")
-    reference, origin = read_connection(os.path.join(directory, CONNECTION_FILE))
+    return _verify(directory, directory, now)
+
+
+def _verify(directory, files, now):
+    """The verified envelope of the connection whose files are in ``files``."""
+    reference, origin = read_connection(os.path.join(files, CONNECTION_FILE))
     keys = policy_keys(directory, origin, now)
-    raw = _private(os.path.join(directory, POLICY_FILE), plus_policy.MAX_ENVELOPE_BYTES, "policy envelope")
+    raw = _private(os.path.join(files, POLICY_FILE), plus_policy.MAX_ENVELOPE_BYTES, "policy envelope")
     return plus_policy.verify(raw, PLUGIN, reference, origin, now, keys=keys)
 
 
-def connected_to_enterprise(env):
-    """Whether the saved connection is to an Ork Meter Enterprise deployment,
-    for wording only. Never raises; an unreadable connection is not one."""
+def _added(directory):
+    """The directories of the connections beside the first, in the order of
+    pairing. Without the first connection nothing is captured, so none of
+    them counts. An order that cannot be read names none."""
     try:
-        directory = data_dir(env)
-        if directory is None:
-            return False
-        return enterprise(read_connection(os.path.join(directory, CONNECTION_FILE))[1])
+        if not os.path.lexists(os.path.join(directory, CONNECTION_FILE)):
+            return []
+        value = json.loads(_private(os.path.join(directory, ADDED_DIR, ORDER_FILE), CONNECTION_MAX_BYTES,
+                                    "connection order"), object_pairs_hook=_unique)
+        keys = value["keys"]
+        if value["v"] != 1 or not isinstance(keys, list) or len(keys) >= MAX_CONNECTIONS:
+            return []
+        if any(not isinstance(key, str) or not re.fullmatch("[0-9a-f]{16}", key) for key in keys):
+            return []
+        return [os.path.join(directory, ADDED_DIR, key) for key in dict.fromkeys(keys)]
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        return False
+        return []
+
+
+def _origin(files):
+    """The origin of the connection whose files are in ``files``, or None.
+    An added connection's directory is named for its origin."""
+    try:
+        origin = read_connection(os.path.join(files, CONNECTION_FILE))[1]
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+    if os.path.basename(os.path.dirname(files)) == ADDED_DIR and os.path.basename(files) != connection_key(origin):
+        return None
+    return origin
+
+
+def connection_key(origin):
+    """The name of an added connection's directory (pluginruntime.connectionKey)."""
+    return hashlib.sha256(origin.encode("ascii")).hexdigest()[:16]
+
+
+def origins(env):
+    """The origins this computer is connected to, in the order of pairing,
+    without any that cannot be read. Never raises."""
+    directory = data_dir(env)
+    if directory is None:
+        return []
+    found = [_origin(files) for files in [directory] + _added(directory)]
+    return list(dict.fromkeys(origin for origin in found if origin is not None))
+
+
+def connected_to_enterprise(env):
+    """Whether a saved connection is to an Ork Meter Enterprise deployment,
+    for wording only. Never raises; an unreadable connection is not one."""
+    return any(enterprise(origin) for origin in origins(env))
 
 
 def message(env):
@@ -233,20 +298,51 @@ def resolve(env, now=None):
     """``(status, policy)``: ``ENTITLED``, ``NOT_ENTITLED`` (connected, no
     Plus, a failed envelope or too long offline) or ``NOT_CONNECTED``, and
     the verified envelope's policy document (None without a verified
-    envelope, entitled or not). The one place the files are read, once
+    envelope, entitled or not). With several connections the document is the
+    governing one (module docstring). The one place the files are read, once
     per call. Never raises."""
     now = time.time() if now is None else now
+    directory = data_dir(env)
+    if directory is None:
+        return NOT_CONNECTED, None
+    first = _resolve(directory, directory, now)
+    added = _added(directory)
+    if not added:
+        return first
+    votes = []
+    for files, (state, policy) in [(directory, first)] + [(files, _resolve(directory, files, now)) for files in added]:
+        origin = _origin(files)
+        if state == ENTITLED and isinstance(policy, dict) and origin is not None:
+            votes.append((enterprise(origin), policy))
+    if not votes:
+        # Connected, and no server allows a reduction.
+        return (first if first[0] != NOT_CONNECTED else (NOT_ENTITLED, None))
+    return ENTITLED, govern(votes)
+
+
+def govern(votes):
+    """The policy document in force. ``votes`` is ``(enterprise, policy)`` for
+    each connection with a vote, at least one, in the order of pairing. The
+    Go runtime's rule is ork-meter internal/connectionpolicy ``Decide``."""
+    top = any(is_enterprise for is_enterprise, _ in votes)
+    deciding = [policy for is_enterprise, policy in votes if is_enterprise == top]
+    levers = [policy.get("levers") if isinstance(policy.get("levers"), dict) else {} for policy in deciding]
+    governing = dict(deciding[0])
+    governing["levers"] = {name: all(each.get(name) is True for each in levers) for each in levers for name in each}
+    return governing
+
+
+def _resolve(directory, files, now):
+    """``resolve`` for the one connection whose files are in ``files``."""
     try:
-        directory = data_dir(env)
-        if directory is None:
-            return NOT_CONNECTED, None
-        if os.path.lexists(os.path.join(directory, POLICY_FILE)):
-            verified = verify(env, now)
+        if os.path.lexists(os.path.join(files, POLICY_FILE)):
+            verified = _verify(directory, files, now)
             state = ENTITLED if plus_policy.entitled(verified, now, OFFLINE_GRACE) else NOT_ENTITLED
             return state, verified["policy"]
-        legacy = os.path.join(directory, FILE_NAME)
+        legacy = os.path.join(files, FILE_NAME)
         if os.path.lexists(legacy):
-            if now >= LEGACY_UNTIL or connected_to_enterprise(env):
+            origin = _origin(files)
+            if now >= LEGACY_UNTIL or origin is not None and enterprise(origin):
                 # An enterprise deployment never had unsigned answers.
                 return NOT_ENTITLED, None
             return (ENTITLED if _current(read(legacy), now) else NOT_ENTITLED), None

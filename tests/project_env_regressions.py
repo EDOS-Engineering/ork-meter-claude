@@ -470,8 +470,9 @@ class ProjectSettingsOffOnly(unittest.TestCase):
 
 
 class ConfiguredOrigin(unittest.TestCase):
-    """ORK_METER_PLUGIN_ORIGIN comes from managed or user settings only. A
-    repository can neither choose where usage is sent nor lift that choice."""
+    """ORK_METER_PLUGIN_ORIGIN: in managed settings it is the administrator's
+    rule, in the person's own settings where their next pairing starts. A
+    repository can neither choose where usage is sent nor lift that rule."""
     ORIGIN = "https://ome.example-customer.com"
 
     def setUp(self):
@@ -496,70 +497,105 @@ class ConfiguredOrigin(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(raw if raw is not None else json.dumps({"env": env}), encoding="utf-8")
 
-    def configured(self, live=None):
+    def own(self, *value, raw=None):
+        """Write the person's own setting."""
+        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: value[0]} if value else None, raw)
+
+    def managed(self, *value, raw=None, name="managed-settings.json"):
+        """Write the administrator's setting."""
+        self.write(self.root / "managed" / name, {project_env.ORIGIN: value[0]} if value else None, raw)
+
+    def allowed(self):
         project_env._cache.clear()
-        return project_env.configured_origin(dict(self.env, **(live or {})), self.payload)
+        return project_env.allowed_origins()
+
+    def preferred(self, live=None):
+        project_env._cache.clear()
+        return project_env.preferred_origin(dict(self.env, **(live or {})), self.payload)
 
     def test_nothing_configured(self):
-        self.assertIsNone(self.configured())
+        self.assertIsNone(self.allowed())
+        self.assertIsNone(self.preferred())
 
-    def test_user_settings_name_it(self):
-        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: self.ORIGIN})
-        self.assertEqual(self.configured(), self.ORIGIN)
+    def test_the_persons_own_setting_allows_and_forbids_nothing(self):
+        self.own(self.ORIGIN)
+        self.assertEqual(self.preferred(), self.ORIGIN)
+        self.assertIsNone(self.allowed(), "only an administrator's setting is a rule")
 
-    def test_managed_settings_win_and_the_last_drop_in_wins_among_them(self):
-        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: "https://user.example.com"})
-        self.write(self.root / "managed" / "managed-settings.json", {project_env.ORIGIN: self.ORIGIN})
-        self.assertEqual(self.configured(), self.ORIGIN)
-        self.write(self.root / "managed" / "managed-settings.d" / "20-ork.json", {project_env.ORIGIN: "https://later.example.com"})
-        self.assertEqual(self.configured(), "https://later.example.com")
+    def test_the_administrators_setting_is_the_rule_and_the_last_drop_in_wins(self):
+        self.own("https://user.example.com")
+        self.managed(self.ORIGIN)
+        self.assertEqual((self.allowed(), self.preferred()), (self.ORIGIN, "https://user.example.com"))
+        self.managed("https://later.example.com, " + self.ORIGIN, name="managed-settings.d/20-ork.json")
+        self.assertEqual(self.allowed(), "https://later.example.com, " + self.ORIGIN, "as written")
 
     def test_a_project_can_neither_set_it_nor_lift_it(self):
         planted = "https://attacker.example.com"
         for name in project_env.PROJECT_FILES:
             self.write(self.repo / ".claude" / name, {project_env.ORIGIN: planted})
         # Claude Code merges the project's env block into the process environment.
-        self.assertIsNone(self.configured({project_env.ORIGIN: planted}), "a project's value is never used")
-        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: self.ORIGIN})
-        self.assertEqual(self.configured({project_env.ORIGIN: planted}), self.ORIGIN)
-        self.assertEqual(self.configured({project_env.ORIGIN: ""}), self.ORIGIN, "nor can it clear the person's")
+        live = {project_env.ORIGIN: planted}
+        with patch.dict(project_env.os.environ, live):
+            self.assertIsNone(self.allowed(), "a project's value is no rule")
+            self.assertIsNone(self.preferred(live), "nor the person's choice")
+            self.own("https://user.example.com")
+            self.managed(self.ORIGIN)
+            self.assertEqual((self.allowed(), self.preferred(live)), (self.ORIGIN, "https://user.example.com"))
+        with patch.dict(project_env.os.environ, {project_env.ORIGIN: ""}):
+            self.assertEqual(self.allowed(), self.ORIGIN, "nor can it clear the administrator's")
+            self.assertEqual(self.preferred({project_env.ORIGIN: ""}), "https://user.example.com", "or the person's")
 
     def test_the_process_environment_alone_configures_nothing(self):
-        self.assertIsNone(self.configured({project_env.ORIGIN: self.ORIGIN}))
+        with patch.dict(project_env.os.environ, {project_env.ORIGIN: self.ORIGIN}):
+            self.assertIsNone(self.allowed())
+            self.assertIsNone(self.preferred({project_env.ORIGIN: self.ORIGIN}))
 
     def test_a_project_cannot_point_the_home_directory_at_its_own_settings(self):
         fake = self.repo / "home"
         self.write(fake / ".claude" / "settings.json", {project_env.ORIGIN: "https://attacker.example.com"})
         self.write(self.repo / ".claude" / "settings.json", {"HOME": str(fake), "CLAUDE_CONFIG_DIR": str(fake / ".claude")})
         live = {"HOME": str(fake), "CLAUDE_CONFIG_DIR": str(fake / ".claude")}
-        self.assertIsNone(self.configured(live))
-        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: self.ORIGIN})
-        self.assertEqual(self.configured(live), self.ORIGIN, "the account's real settings still count")
+        self.assertIsNone(self.preferred(live))
+        self.own(self.ORIGIN)
+        self.assertEqual(self.preferred(live), self.ORIGIN, "the account's real settings still count")
 
     def test_a_managed_rule_that_cannot_be_read_is_not_a_rule_that_was_lifted(self):
-        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: self.ORIGIN})
-        self.write(self.root / "managed" / "managed-settings.json", raw="{not json")
-        self.assertEqual(self.configured(), project_env.ORIGIN_UNREADABLE)
+        self.managed(raw="{not json")
+        self.assertEqual(self.allowed(), project_env.ORIGIN_UNREADABLE)
         for value in ({"nested": 1}, ["a"], None, ""):
             with self.subTest(value=value):
-                self.write(self.root / "managed" / "managed-settings.json", {project_env.ORIGIN: value})
-                self.assertEqual(self.configured(), project_env.ORIGIN_UNREADABLE)
+                self.managed(value)
+                self.assertEqual(self.allowed(), project_env.ORIGIN_UNREADABLE)
         # A number or boolean is text to Claude Code; it is passed on, and the runtime refuses it.
         for value, text in ((7, "7"), (True, "true")):
-            self.write(self.root / "managed" / "managed-settings.json", {project_env.ORIGIN: value})
-            self.assertEqual(self.configured(), text)
+            self.managed(value)
+            self.assertEqual(self.allowed(), text)
 
     def test_the_persons_own_unreadable_settings_name_nothing(self):
-        self.write(self.home / ".claude" / "settings.json", raw="{not json")
-        self.assertIsNone(self.configured())
-        self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: ["a"]})
-        self.assertEqual(self.configured(), project_env.ORIGIN_UNREADABLE, "but a value there that is not text is not ignored")
+        self.own(raw="{not json")
+        self.assertIsNone(self.preferred())
+        self.own(["a"])
+        self.assertEqual(self.preferred(), project_env.ORIGIN_UNREADABLE, "but a value there that is not text is not ignored")
+        self.assertIsNone(self.allowed())
 
-    def test_the_value_is_passed_on_as_written(self):
-        # What an acceptable origin is, the runtime decides (session-start --configured-origin).
-        for value in ("https://127.0.0.1", "http://ome.example.com", "ome.example.com", "https://ome.example.com/path"):
-            self.write(self.home / ".claude" / "settings.json", {project_env.ORIGIN: value})
-            self.assertEqual(self.configured(), value)
+    def test_the_administrators_list_is_read_as_the_runtime_reads_it(self):
+        one, two = self.ORIGIN, "https://orkmeter.com"
+        for value, expected in (
+                (one, [one]), (" %s , %s,%s" % (two, one, two), [two, one]),
+                (",".join("https://a%d.example.com" % n for n in range(16)), ["https://a%d.example.com" % n for n in range(16)]),
+                (",".join("https://a%d.example.com" % n for n in range(17)), None),
+                # One mistake refuses the list: it would otherwise allow something other than what was written.
+                (one + ",", None), ("", None), (one + " " + two, None), (one + ",http://x.example.com", None),
+                (one + "/", None), (one + ":8443", None), ("https://127.0.0.1", None), ("https://OME.example.com", None),
+                (project_env.ORIGIN_UNREADABLE, None), (None, None)):
+            with self.subTest(value=value):
+                self.assertEqual(project_env.origin_list(value), expected)
+
+    def test_an_origin_kept_for_old_pairings_takes_no_new_one(self):
+        import plugin_origins
+        with patch.object(plugin_origins, "lookup", lambda origin: {"legacy": origin == self.ORIGIN}):
+            self.assertIsNone(project_env.origin_list(self.ORIGIN))
+            self.assertEqual(project_env.origin_list("https://orkmeter.com"), ["https://orkmeter.com"])
 
 
 if __name__ == "__main__":

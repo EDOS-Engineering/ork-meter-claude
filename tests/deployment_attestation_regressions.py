@@ -216,5 +216,116 @@ class EnterpriseEntitlement(unittest.TestCase):
         self.assertEqual(entitlement.message({}), entitlement.MESSAGE)
 
 
+class SeveralConnections(unittest.TestCase):
+    """Which policy governs when this computer is connected to several
+    servers: the same table as the Go runtime's
+    TestTheGoverningPolicyOverTheSet (ork-meter internal/pluginruntime)."""
+    A, B = "https://orkmeter.com", "https://ork-meter.edos.io"
+    E, F = ORIGIN, "https://second.attestation-test.invalid"
+
+    def store(self, *connections):
+        """Write each ``(origin, on, tunables, entitled)`` as the runtime keeps
+        it, the first in the plugin's own directory."""
+        shutil.rmtree(self.data)
+        os.mkdir(self.data, 0o700)
+        keys = []
+        for number, (origin, on, tunables, entitled) in enumerate(connections):
+            where = ""
+            if number:
+                keys.append(entitlement.connection_key(origin))
+                where = os.path.join("connections", keys[-1])
+            reference = "%032x" % (number + 1)
+            key_id, seed = (POLICY_KEY_ID, POLICY_SEED) if entitlement.enterprise(origin) else (origin, plus_policy_sign.SEED)
+            self.write(os.path.join(where, "connection.json"), json.dumps({"reference": reference, "origin": origin}).encode())
+            self.write(os.path.join(where, "plus-policy.json"), plus_policy_sign.envelope(
+                key_id=key_id, seed=seed, issuer=origin, audience=reference, now=DURING, optimize=entitled,
+                state="active" if entitled else "free", until="2099-01-01T00:00:00Z" if entitled else None,
+                policy={"id": origin, "levers": {name: name in on for name in ("trim", "dedupe", "delta")},
+                        "tunables": tunables}))
+        if keys:
+            self.write(os.path.join("connections", "index.json"), json.dumps({"v": 1, "keys": keys}).encode())
+        self.write(os.path.join("attestations", HOST + ".json"), fixture("valid.json"))
+
+    write = EnterpriseEntitlement.write
+
+    def setUp(self):
+        EnterpriseEntitlement.setUp(self)
+        public = plus_policy_sign.public_key()
+        cells = mock.patch.dict(entitlement.plus_policy.PUBLIC_KEYS, {origin: (public, origin) for origin in (self.A, self.B)})
+        cells.start()
+        self.addCleanup(cells.stop)
+
+    def governing(self):
+        status, policy = entitlement.resolve(self.env, DURING)
+        return status, policy and (policy["id"], sorted(k for k, on in policy["levers"].items() if on), policy["tunables"])
+
+    def test_the_governing_policy_over_the_set(self):
+        real = entitlement.policy_keys
+        # The contract attests one test deployment; the second one's keys are given here.
+        second = {POLICY_KEY_ID: (plus_policy_sign.public_key(POLICY_SEED), self.F)}
+        a = (self.A, ("trim", "dedupe"), {"trim.budget_bash": 9000, "trim.budget_read": 9001})
+        b = (self.B, ("trim", "delta"), {"trim.budget_bash": 8000, "trim.budget_grep": 8002})
+        e = (self.E, ("dedupe",), {"trim.budget_bash": 7000, "trim.budget_glob": 7003})
+        f = (self.F, ("dedupe", "delta"), {"trim.budget_bash": 6000, "trim.budget_webfetch": 6004})
+        yes, no = (lambda said: said + (True,)), (lambda said: said + (False,))
+        on = entitlement.ENTITLED
+        with mock.patch.object(entitlement, "policy_keys",
+                               lambda directory, origin, now: second if origin == self.F else real(directory, origin, now)):
+            for name, connections, expected in (
+                    ("one connection is its own policy", (yes(a),), (on, (self.A, ["dedupe", "trim"], a[2]))),
+                    ("two public ones: the first's limits", (yes(a), yes(b)), (on, (self.A, ["trim"], a[2]))),
+                    ("the first is not entitled", (no(a), yes(b)), (on, (self.B, ["delta", "trim"], b[2]))),
+                    ("enterprise outranks public", (yes(a), yes(b), yes(f)), (on, (self.F, ["dedupe", "delta"], f[2]))),
+                    ("two enterprise ones", (yes(a), yes(e), yes(f)), (on, (self.E, ["dedupe"], e[2]))),
+                    ("an unentitled enterprise one", (yes(a), no(e)), (on, (self.A, ["dedupe", "trim"], a[2]))),
+                    ("none is entitled", (no(a), no(e)), (entitlement.NOT_ENTITLED, (self.A, ["dedupe", "trim"], a[2])))):
+                with self.subTest(name):
+                    self.store(*connections)
+                    self.assertEqual(self.governing(), expected)
+
+    def test_a_connection_that_cannot_be_verified_has_no_vote(self):
+        a, e = (self.A, ("trim",), {}, True), (self.E, ("dedupe",), {}, True)
+        alone = (entitlement.ENTITLED, (self.A, ["trim"], {}))
+        added = os.path.join("connections", entitlement.connection_key(self.E))
+
+        def copied():
+            for name in ("plus-policy.json", "connection.json"):
+                shutil.copy(os.path.join(self.data, name), os.path.join(self.data, added, name))
+        for name, damage in (
+                ("its attestation is gone", lambda: os.unlink(os.path.join(self.data, "attestations", HOST + ".json"))),
+                ("its policy is damaged", lambda: self.write(os.path.join(added, "plus-policy.json"), b"{")),
+                ("it has no policy yet", lambda: os.unlink(os.path.join(self.data, added, "plus-policy.json"))),
+                ("its connection is damaged", lambda: self.write(os.path.join(added, "connection.json"), b"{")),
+                ("another server's files are in its place", copied),
+                ("the order is damaged", lambda: self.write(os.path.join("connections", "index.json"), b"{")),
+                ("the order names a path", lambda: self.write(os.path.join("connections", "index.json"),
+                                                              b'{"v":1,"keys":["../../elsewhere"]}'))):
+            with self.subTest(name):
+                self.store(a, e)
+                self.assertEqual(self.governing(), (entitlement.ENTITLED, (self.E, ["dedupe"], {})))
+                damage()
+                self.assertEqual(self.governing(), alone)
+
+    def test_a_first_connection_that_fails_leaves_the_others_their_vote(self):
+        self.store((self.A, ("trim",), {}, True), (self.E, ("dedupe",), {}, True))
+        self.write("plus-policy.json", b"{")
+        self.assertEqual(self.governing(), (entitlement.ENTITLED, (self.E, ["dedupe"], {})))
+        os.unlink(os.path.join(self.data, "connection.json"))
+        self.assertEqual(entitlement.resolve(self.env, DURING)[0], entitlement.NOT_ENTITLED, "nothing is captured without it")
+
+    def test_the_connected_origins(self):
+        self.assertEqual(entitlement.origins(self.env), [])
+        self.assertEqual(entitlement.origins({}), [])
+        self.store((self.A, (), {}, True), (self.B, (), {}, True), (self.E, (), {}, True))
+        self.assertEqual(entitlement.origins(self.env), [self.A, self.B, self.E])
+        self.assertEqual(entitlement.message(self.env), entitlement.ENTERPRISE_MESSAGE)
+        self.store((self.A, (), {}, True), (self.B, (), {}, True))
+        self.assertEqual(entitlement.message(self.env), entitlement.MESSAGE)
+
+    def test_the_name_of_an_added_connections_directory(self):
+        # ork-meter internal/pluginruntime connectionKey: the first 8 bytes of the origin's SHA-256, in hex.
+        self.assertEqual(entitlement.connection_key("https://orkmeter.com"), "15342b2f7a49b772")
+
+
 if __name__ == "__main__":
     unittest.main()

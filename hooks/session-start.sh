@@ -115,10 +115,9 @@ can_open_browser() {
     *) return 1 ;;
   esac
 }
-# $1: the configured origin (ORK_METER_PLUGIN_ORIGIN), or empty. A configured
-# origin is where a new pairing starts, as for /ork-meter:connect
-# (scripts/pairing.py destination); the runtime verifies its attestation
-# before it opens anything.
+# $1: where a first pairing starts, as for /ork-meter:connect
+# (scripts/pairing.py starting_origin), or empty for the default. The runtime
+# verifies an attestation, where one is needed, before it opens anything.
 start_connect() {
   local name selector=(--environment production)
   [ -z "$1" ] || selector=(--origin "$1")
@@ -152,10 +151,10 @@ page_opened() {
 }
 now_epoch() { date +%s 2>/dev/null; }
 # Prints the session's one line, or nothing. $1: 1 when this Claude
-# configuration is connected. $2: the configured origin, empty when none, or
-# "unreadable" (then nothing is started: connect would be refused).
+# configuration is connected. $2: where a first pairing starts, empty for the
+# default, or "-" (then nothing is started: connect would be refused).
 first_run_connect() {
-  local connected=$1 configured=${2:-} marker nudge now last=
+  local connected=$1 start=${2:-} marker nudge now last=
   ! auto_connect_off || return 0
   case "${CLAUDE_PLUGIN_DATA:-}" in /* | [A-Za-z]:[\\/]*) ;; *) return 0 ;; esac
   marker=$(attempt_marker) nudge=$(nudge_marker)
@@ -167,14 +166,14 @@ first_run_connect() {
     return 0
   fi
   [ "$(head -c 9 "$marker" 2>/dev/null)" != connected ] || return 0
-  [ "$configured" != unreadable ] || return 0
+  [ "$start" != - ] || return 0
   if [ ! -e "$marker" ] && can_open_browser; then
     # noclobber creates the record exclusively: of concurrent first
     # sessions, one opens the page.
     if (umask 077 && mkdir -p "$CLAUDE_PLUGIN_DATA" && set -C && printf 'opened %s\n' "$now" > "$marker") 2>/dev/null; then
-      if start_connect "$configured" >/dev/null 2>&1; then
+      if start_connect "$start" >/dev/null 2>&1; then
         (umask 077 && printf '%s\n' "$now" > "$nudge") 2>/dev/null
-        # Only when a page opened: a configured origin without a current
+        # Only when a page opened: a destination without a current
         # attestation, or no platform, is refused and opens nothing.
         page_opened || return 0
         printf '%s\n' "Ork Meter: opening its setup page in your browser to connect (first run only; nothing is sent until you approve there). Not now? Close it; /ork-meter:connect works any time."
@@ -219,16 +218,20 @@ restart_notice() {
 # The runtime's own lines are not shown, but its not-connected one tells
 # first_run_connect that this configuration is not connected.
 #
-# The origin this computer is configured for (ORK_METER_PLUGIN_ORIGIN in
-# managed or user settings, never a project's: hooks/lib/project_env.py) goes
-# to the runtime, which holds every connection to it. When it cannot be
-# determined (no usable Python) and one was in force, the runtime is told so
+# What the administrator allows (ORK_METER_PLUGIN_ORIGIN in managed settings
+# only: hooks/lib/project_env.py) goes to the runtime, which holds every
+# connection to it. The person's own setting does not: it only says where a
+# first pairing starts, the second line of the answer. When this cannot be
+# determined (no usable Python) and a rule was in force, the runtime is told so
 # rather than told there is none: it then sends nothing until this works again.
-origin_args=()
+origin_args=() start=
 if configured=$(bash "$root/hooks/py.sh" --script scripts/pairing.py configured-origin 2>/dev/null </dev/null); then
+  configured=${configured//$'\r'/}
+  case "$configured" in *$'\n'*) start=${configured#*$'\n'} ;; esac
+  configured=${configured%%$'\n'*}
   [ -z "$configured" ] || origin_args=(--configured-origin "$configured")
 elif [ -e "${CLAUDE_PLUGIN_DATA:-}/configured-origin" ]; then
-  origin_args=(--configured-origin unreadable)
+  origin_args=(--configured-origin unreadable) start=-
 fi
 status=0
 notice=$(bash "$root/scripts/runtime.sh" --if-installed session-start ${origin_args[@]+"${origin_args[@]}"} 2>/dev/null) || status=$?
@@ -261,7 +264,7 @@ if [ -n "$conflict" ]; then
   printf '%s\n' "$conflict"
   exit 0
 fi
-line=$(first_run_connect "$connected" "${origin_args[1]:-}" 2>/dev/null) || line=
+line=$(first_run_connect "$connected" "$start" 2>/dev/null) || line=
 restart=$(restart_notice 2>/dev/null) || restart=
 if [ -n "$line" ] && [ -n "$restart" ]; then line="$line $restart"; else line="$line$restart"; fi
 [ -z "$line" ] || json_message "$line"

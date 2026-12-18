@@ -1,7 +1,8 @@
 # Ork Meter Enterprise deployments: administrator guide
 
 An organization that runs on an Ork Meter Enterprise deployment points its
-computers at that deployment with one setting. This page is for the
+computers at that deployment with one setting, which is also the limit on
+where the plugin may send anything. This page is for the
 administrator who sets it. The contract behind it is EDOS-Engineering/ork-meter
 `docs/deployment-attestation.md`.
 
@@ -25,16 +26,43 @@ block of Claude Code's managed settings:
 | Windows | `C:\Program Files\ClaudeCode\managed-settings.json` |
 
 Drop-in files in `managed-settings.d/` beside it are read too, in name order;
-the last one that names the setting wins. A person without managed settings
-can put the same line in their user settings (`~/.claude/settings.json`).
-Managed settings win over user settings.
+the last one that names the setting wins.
 
-The value must be exactly `https://` followed by a lower-case DNS name: no IP
-address, port, path or trailing slash.
+Each origin must be exactly `https://` followed by a lower-case DNS name: no
+IP address, port, path or trailing slash.
 
-The plugin reads this setting from those files only. It does not read it from
-the process environment or from a project's `.claude/settings.json`, so a
-repository can neither choose where usage is sent nor undo your choice.
+### More than one server
+
+A computer can be connected to several servers at once. To allow more than
+one, separate them with commas (at most 16):
+
+```json
+{
+  "env": {
+    "ORK_METER_PLUGIN_ORIGIN": "https://ork.example-customer.com, https://orkmeter.com"
+  }
+}
+```
+
+The plugin then connects to these and to no other. A new pairing starts at the
+first one that the computer is not connected to yet. Plugin versions up to
+0.5.12 read one origin only and stop all sending when they find a list, so
+update the plugin everywhere before you set one.
+
+### In a person's own settings
+
+The same line in a person's user settings (`~/.claude/settings.json`) is not a
+limit. It only chooses where their next pairing starts, within what you allow,
+and it stops no connection.
+
+### Which files are read
+
+The plugin reads your setting from the managed settings files above only. A
+policy delivered another way, such as a macOS configuration profile, the
+Windows registry or the Claude console, is not seen and not applied. Nor does
+the plugin read it from the process environment or from a project's
+`.claude/settings.json`, so a repository can neither choose where usage is sent
+nor undo your choice.
 
 ## What people see
 
@@ -64,32 +92,39 @@ nobody has to pair again.
 
 ## Changing or removing the setting
 
-The setting decides where a **new** connection goes. It never moves an
-existing one:
+The setting is read at the start of each session. It decides where a new
+connection may go and what existing ones are sent. It never disconnects one:
 
-- A computer already connected somewhere else (Ork Meter, or another
-  deployment) stops sending as soon as the setting names your deployment.
-  The session-start line names both destinations and tells the person to run
-  `/ork-meter:disconnect` and then `/ork-meter:connect`.
-- Removing the setting does not disconnect anyone. A connection to your
-  deployment keeps working until the person disconnects.
+- A connection to a server you do not allow is sent nothing from then on. The
+  session-start line names it and the servers you allow.
+  `/ork-meter:connect` adds a connection to an allowed one; the other
+  connections stay saved.
+- What is recorded while a server is not allowed is never sent to it, also
+  after you allow it again. It then gets what is recorded from that moment on,
+  and what was still waiting from before your rule.
+- Removing the setting does not disconnect anyone. Every connection works
+  until the person disconnects it.
 - A value that is not an exact `https://` origin, or a managed settings file
   that cannot be read, stops all sending until it is corrected. A rule that
   cannot be read is not treated as a rule that was lifted.
 
 ## What goes where
 
-With the setting in place, token counters and usage events go to your
-deployment and nowhere else. Nothing is sent to `https://orkmeter.com`.
+Token counters, usage events and savings go to each connected server you
+allow, and nowhere else: with only your deployment in the setting, nothing is
+sent to `https://orkmeter.com`. Each server gets them from its own pairing on.
+When several are connected, the savings settings of an Enterprise deployment
+decide over those of Ork Meter.
 What is captured is the same as for Ork Meter; the README's "Runtime and
 data" section lists it and what stays on the computer.
 
 ## Checking a computer
 
-- `/ork-meter:status` shows the destination. `origin_conflict` means the
-  computer is connected to one destination and configured for another, the
-  setting cannot be used, or the deployment has no current attestation; its
-  next step says which.
-- The saved connection is `connection.json` in the plugin's data directory;
-  the attestation on file is `attestations/<host>.json` beside it. Neither
-  is a secret.
+- `/ork-meter:status` shows every connection with its destination.
+  `origin_conflict` means your setting does not allow that destination or
+  cannot be used, or the deployment has no current attestation; its next step
+  says which.
+- The first saved connection is `connection.json` in the plugin's data
+  directory, and each further one is `connections/<key>/connection.json`; the
+  attestations on file are `attestations/<host>.json`. None of them is a
+  secret.

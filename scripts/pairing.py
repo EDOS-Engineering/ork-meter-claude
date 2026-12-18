@@ -50,6 +50,8 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hooks/lib"))
 
+import entitlement  # noqa: E402
+import plugin_origins  # noqa: E402
 import project_env  # noqa: E402
 
 RECORD = "remote-pairing.json"
@@ -262,39 +264,74 @@ def bash_path():
     raise Failure("unavailable", "bash was not found in an absolute PATH directory; Ork Meter needs it to start its runtime.")
 
 
-def configured_origin():
-    """What ORK_METER_PLUGIN_ORIGIN is set to in managed or user settings
-    (hooks/lib/project_env.py); a project's value is never read."""
-    return project_env.configured_origin(os.environ)
+SETTING = project_env.ORIGIN
+
+
+def allowed_origins():
+    """The origins the administrator allows (managed settings), or None when
+    they set none. A value that cannot be read or used allows nothing."""
+    value = project_env.allowed_origins()
+    if value is None:
+        return None
+    origins = project_env.origin_list(value)
+    if origins is None:
+        raise Failure("origin_conflict", "Your administrator's %s setting could not be read, or is not an exact https "
+                      "origin or a list of them, so nothing is sent and no connection can be added. Ask your "
+                      "administrator to check it." % SETTING)
+    return origins
+
+
+def starting_origin(allowed, data):
+    """Where a new pairing starts when the person names no destination: the
+    origin in their own user settings, else the first one their administrator
+    allows that is not connected yet, else None for the default."""
+    preferred = project_env.preferred_origin(os.environ)
+    if allowed is not None and preferred not in allowed:
+        connected = entitlement.origins({"CLAUDE_PLUGIN_DATA": str(data)})
+        return next((origin for origin in allowed if origin not in connected), allowed[0])
+    if preferred is not None and not plugin_origins.canonical(preferred):
+        raise Failure("invalid_destination", "%s in your settings is not an exact https origin. Correct it, or run "
+                      "/ork-meter:connect with the destination." % SETTING)
+    return preferred
 
 
 def show_configured_origin(args):
-    """For hooks/session-start.sh: the configured origin on one line, or
-    nothing. Not JSON: the value goes straight to the runtime."""
-    value = configured_origin()
-    if value:
-        sys.stdout.write(value + "\n")
+    """For hooks/session-start.sh, two lines that are not JSON: what the
+    administrator allows, as written, for the runtime; and where a first
+    pairing starts (empty for the default, "-" when none can start)."""
+    try:
+        start = starting_origin(allowed_origins(), data_dir(args.plugin_data)) or ""
+    except Failure:
+        start = "-"
+    sys.stdout.write("%s\n%s\n" % (" ".join((project_env.allowed_origins() or "").split()), start))
     return 0
 
 
-def destination(environment):
-    """The selector to give the runtime's connect. A configured origin is
-    where a new pairing starts; choosing another environment on the command
-    line is refused here, before the runtime is started."""
-    configured = configured_origin()
-    if not configured:
-        return ["--environment", environment]
-    if environment != "production":
-        raise Failure("origin_conflict", "This computer is configured to connect to %s (ORK_METER_PLUGIN_ORIGIN in "
-                      "managed or user settings), so it cannot connect to the %s environment. "
-                      "Run /ork-meter:connect without choosing an environment." % (configured, environment))
-    return ["--origin", configured]
+def destination(args, data):
+    """The selector to give the runtime's connect. What the person names wins
+    over their own settings, and nothing wins over their administrator's: that
+    is applied here, before the runtime is started, and by the runtime."""
+    allowed = allowed_origins()
+    if args.origin is not None:
+        if not plugin_origins.canonical(args.origin):
+            raise Failure("invalid_destination", "That is not an exact https origin, such as "
+                          "https://ork.example-customer.com. Nothing was sent.")
+        chosen, selector = args.origin, ["--origin", args.origin]
+    elif args.environment is not None:
+        chosen, selector = plugin_origins.for_environment(args.environment), ["--environment", args.environment]
+    else:
+        chosen = starting_origin(allowed, data)
+        selector = ["--environment", plugin_origins.DEFAULT_ENVIRONMENT] if chosen is None else ["--origin", chosen]
+    if allowed is not None and chosen not in allowed:
+        raise Failure("origin_conflict", "Your administrator allows this plugin to connect only to %s, not to %s."
+                      % (", ".join(allowed), chosen))
+    return selector
 
 
 def connect(args):
     data = data_dir(args.plugin_data)
     command = [bash_path(), str(ROOT / "scripts/runtime.sh"), "--plugin-data", str(data), "connect",
-               *destination(args.environment)]
+               *destination(args, data)]
     completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     sys.stderr.write(completed.stderr)
     forget(data)   # any earlier terminal setup is replaced by this one
@@ -399,7 +436,9 @@ def main(argv=None):
     parser.add_argument("--plugin-data")
     commands = parser.add_subparsers(dest="command", required=True)
     one = commands.add_parser("connect")
-    one.add_argument("--environment", choices=("production", "dev"), default="production")
+    where = one.add_mutually_exclusive_group()
+    where.add_argument("--environment", choices=("production", "dev"))
+    where.add_argument("--origin")
     two = commands.add_parser("prepare")
     two.add_argument("--plan", choices=PLANS)
     two.add_argument("--permitted", choices=("yes",))

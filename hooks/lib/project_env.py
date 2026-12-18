@@ -463,24 +463,23 @@ ORIGIN = "ORK_METER_PLUGIN_ORIGIN"
 # an origin, so the runtime records a conflict and nothing is sent until the
 # setting is corrected: a rule that cannot be read is not a rule that was lifted.
 ORIGIN_UNREADABLE = "unreadable"
+MAX_ORIGINS = 16   # pluginruntime.maxAllowedOrigins
 
 
-def configured_origin(env, payload=None):
-    """The origin an administrator (managed settings) or the person (user
-    settings) configured for this computer, as written; None when neither
-    names one. Managed settings win, and among them the last drop-in.
+def allowed_origins():
+    """The origins an administrator allows, as written in managed settings
+    (one origin or a comma-separated list); None when managed settings do not
+    name any. Among them the last drop-in wins.
 
     Only those files are read. The process environment is never consulted,
     because a project's settings merge into it and a hook cannot tell where a
-    value came from: a repository must not be able to choose where usage is
-    sent, nor to lift an administrator's choice. A project's own value is
-    therefore neither used nor reported here.
+    value came from: a repository must not be able to lift an
+    administrator's choice.
 
     A managed file that exists but cannot be read, and a value that is not
-    text, give ``ORIGIN_UNREADABLE``. The person's own unreadable settings
-    file counts as naming nothing: they could remove the setting anyway.
-    Whether the value is an acceptable origin is the runtime's decision
-    (``session-start --configured-origin``). Never raises."""
+    text, give ``ORIGIN_UNREADABLE``. Whether the value is an acceptable list
+    is the runtime's decision (``session-start --configured-origin``). Never
+    raises."""
     try:
         key = _key(ORIGIN)
         managed = None
@@ -490,8 +489,35 @@ def configured_origin(env, payload=None):
                 managed = ORIGIN_UNREADABLE
             elif key in block:
                 managed = block[key] if isinstance(block[key], str) and block[key] else ORIGIN_UNREADABLE
-        if managed is not None:
-            return managed
+        return managed
+    except Exception:
+        return ORIGIN_UNREADABLE
+
+
+def origin_list(value):
+    """The origins in the administrator's ``value``, in order and once each,
+    or None when one is not an exact https origin a connection may go to. The
+    runtime's own reading, which decides what is sent, is ork-meter
+    internal/pluginruntime ``parseAllowed``."""
+    import plugin_origins   # only here: the hooks that never ask don't load it
+    out = []
+    for origin in value.split(",") if isinstance(value, str) else [""]:
+        origin = origin.strip()
+        if not plugin_origins.canonical(origin) or (plugin_origins.lookup(origin) or {}).get("legacy"):
+            return None
+        if origin not in out:
+            out.append(origin)
+    return out if len(out) <= MAX_ORIGINS else None
+
+
+def preferred_origin(env, payload=None):
+    """The origin the person set in their own user settings, as written: where
+    their next pairing starts, and nothing more. None when they set none, or
+    their settings cannot be read; ``ORIGIN_UNREADABLE`` for a value that is
+    not text. A project's own value, and the process environment it merges
+    into, are neither used nor reported. Never raises."""
+    try:
+        key = _key(ORIGIN)
         # The home directory may itself come from a project's settings.
         found = _discover(env, payload)
         home_vars = {_key(v) for v in HOME_VARS}
@@ -502,7 +528,7 @@ def configured_origin(env, payload=None):
             return None
         return block[key] if isinstance(block[key], str) and block[key] else ORIGIN_UNREADABLE
     except Exception:
-        return ORIGIN_UNREADABLE
+        return None
 
 
 def project_names(env, payload=None):
