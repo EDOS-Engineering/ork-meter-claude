@@ -2,7 +2,7 @@ Third-party notices for the Ork Meter plugin runtime
 (runtime/<os>-<arch>/ork-meter-plugin-runtime, .exe on Windows).
 
 The runtime is cmd/claude-plugin-runtime of EDOS-Engineering/ork-meter at
-f4e1678731e3d4175116318d9540a6bbfe7bfadb,
+b562e11eae027b103421d3d85c899e1dd6eed4c8,
 built with CGO_ENABLED=0 and go1.27.5. It statically links the
 Go standard library and the 13 Go module(s) below, listed by
 `go list -deps` for each target with that toolchain. Each is licensed under
