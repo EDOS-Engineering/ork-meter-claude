@@ -100,8 +100,9 @@ KINDS = {
     "loop_warning": Kind("count", "loop guard warning", "loop", ("loop-guard.py",), ("failures",), ()),
     "loop_stop": Kind("count", "loop guard stop", "loop", ("loop-guard.py",), ("failures",), ()),
     "turn_skipped": Kind("count", "model turn skipped by a completion wait", "turn_skipped", ("polling-completion.py",),
-                         ("source", "waited_seconds", "context_tokens", "est_cache_read_tokens_avoided",
-                          "requested_sleep_seconds"), ("requested_sleep_seconds",)),
+                         ("turns", "added_tokens", "est_output_tokens_avoided", "source", "waited_seconds",
+                          "context_tokens", "est_cache_read_tokens_avoided", "requested_sleep_seconds", "cadence_seconds"),
+                         ("requested_sleep_seconds", "cadence_seconds")),
 }
 ORDER = tuple(KINDS)
 COMMON_FIELDS = ("ts", "session_id", "tool", "kind", "reducer_version", "policy_version", "bytes_before", "bytes_after",
@@ -288,28 +289,51 @@ def context_nudge_accepted(context_tokens, nudged_session_id, action):
                 {"context_tokens": int(context_tokens), "nudged_session_id": nudged_session_id, "action": action})
 
 
-def turn_skipped(tool, source, waited_seconds, context_tokens, requested_sleep_seconds=None):
-    """One model call the completion-aware polling runtime made unnecessary
-    (``turn_skipped``): a background launch whose result came back in the
-    launch's own tool result (``source`` "launch"), or a poll of an owned task
-    held past the wait the model asked for until the task had finished
-    (``source`` "poll"; ``tool`` is the poll's own, Bash or Read). Only a
-    settled wait builds one: the completion receipt was seen.
+def turn_skipped(tool, source, waited_seconds, context_tokens, requested_sleep_seconds=None, sizing=None):
+    """The model calls the completion-aware polling runtime made unnecessary
+    with one settled wait (``turn_skipped``): a background launch whose
+    result came back in the launch's own tool result (``source`` "launch"),
+    or a poll of an owned task held past the wait the model asked for until
+    the task had finished (``source`` "poll"; ``tool`` is the poll's own,
+    Bash or Read). Only a settled wait builds one: the completion receipt was
+    seen.
 
-    ``context_tokens`` is the conversation's context when it happened (the
-    last assistant message's usage, ``measure.context_tokens``), 0 when
-    unknown; the spared call would have read it again, mostly from the prompt
-    cache, so it is the line's ``est_cache_read_tokens_avoided``. Nothing was
-    removed from what the model saw: bytes and ``est_tokens_avoided`` are 0.
-    ``waited_seconds`` and ``requested_sleep_seconds`` (None when the model
-    asked for no sleep) stay local."""
+    ``sizing`` is ``turn_sizing.size``'s (None: one call, unsized). ``turns``
+    is how many calls the wait spared and counts as that many events
+    (``summarise``). ``context_tokens`` (C) is the conversation's context
+    when it happened (the last assistant message's usage,
+    ``measure.context_tokens``), 0 when unknown; each spared call would have
+    re-read it, grown by the ``added_tokens`` (A) of the spared calls before
+    it, so ``est_cache_read_tokens_avoided`` is ``n*C + A*n(n-1)/2``. The
+    spared calls' own additions to the context are ``est_tokens_avoided``
+    (``n*A``) and their output ``est_output_tokens_avoided`` (``n*O``).
+    Nothing was removed from what the model saw: bytes are 0.
+    ``waited_seconds``, ``requested_sleep_seconds`` (None when the model
+    asked for no sleep) and ``cadence_seconds`` stay local."""
+    import turn_sizing
+    sizing = sizing or turn_sizing.UNSIZED
+    turns = max(1, int(sizing.get("turns") or 1))
+    added = max(0, int(sizing.get("added_tokens") or 0))
+    output = max(0, int(sizing.get("output_tokens") or 0))
     tokens = max(0, int(context_tokens or 0))
-    fields = {"source": "launch" if source == "launch" else "poll",
-              "waited_seconds": round(max(0.0, float(waited_seconds)), 3),
-              "context_tokens": tokens, REALISED_FIELD: tokens}
+    fields = {"turns": turns, "added_tokens": added, "est_output_tokens_avoided": turns * output}
+    fields.update({"source": "launch" if source == "launch" else "poll",
+                   "waited_seconds": round(max(0.0, float(waited_seconds)), 3),
+                   "context_tokens": tokens, REALISED_FIELD: turn_sizing.cache_reads(turns, tokens, added)})
     if requested_sleep_seconds is not None:
         fields["requested_sleep_seconds"] = round(max(0.0, float(requested_sleep_seconds)), 3)
-    return _row(tool, "turn_skipped", 0, 0, fields)
+    if sizing.get("cadence_seconds") is not None:
+        fields["cadence_seconds"] = sizing["cadence_seconds"]
+    row = _row(tool, "turn_skipped", 0, 0, fields)
+    row["est_tokens_avoided"] = turns * added
+    return row
+
+
+def events(row):
+    """How many events one line of a count-only kind stands for: a
+    ``turn_skipped`` line's ``turns`` (1 in lines before 0.5.15), else 1."""
+    turns = row.get("turns") if row.get("kind") == "turn_skipped" else None
+    return turns if type(turns) is int and 1 <= turns <= 10000 else 1
 
 
 def realised_cache_reads(rows):
@@ -437,7 +461,7 @@ def summarise(rows):
                                         "bytes_avoided": 0, "est_tokens_avoided": 0})
         before = _int(row.get("bytes_before"))
         after = _int(row.get("bytes_after"))
-        bucket["count"] += 1
+        bucket["count"] += events(row)
         bucket["bytes_before"] += before
         bucket["bytes_after"] += after
         bucket["bytes_avoided"] += max(0, before - after)

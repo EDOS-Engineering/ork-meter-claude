@@ -336,64 +336,407 @@ def trim_head(text, budget, start_line=1):
 
 
 def is_test_command(command):
-    if not isinstance(command, str):
-        return False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()`\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        words = list(lexer)
-    except ValueError:
-        return False
-    if not words:
-        return False
-    executable = words[0].rsplit("/", 1)[-1].lower()
-    if executable in {"bash", "sh", "zsh"} and len(words) == 3 and words[1] in {"-c", "-lc", "-ec"}:
-        return is_test_command(words[2])
-    if words[0] == "cd" and len(words) >= 4 and words[2] == "&&":
-        words = words[3:]
-        executable = words[0].rsplit("/", 1)[-1].lower()
-    if any(re.fullmatch(r"[;&|<>()`\n]+", word) or "$(" in word or "`" in word for word in words):
-        return False
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", executable):
-        position = 1
-        while position < len(words) and words[position] in {"-B", "-I", "-S", "-E", "-s", "-u", "-q"}:
-            position += 1
-        if words[position:position + 1] != ["-m"]:
-            return False
-        words = words[position + 1:]
-        executable = words[0].lower() if words else ""
-    if executable == "npx" and len(words) > 1:
-        words = words[1:]
-        executable = words[0].lower()
-    tail = words[1:]
-    if executable in {"pytest", "pytest.exe", "py.test", "jest", "vitest", "mocha", "unittest"}:
-        return True
+    """Whether ``command``'s output holds a test run's (``test_runners``)."""
+    return bool(test_runners(command))
+
+
+# Pipeline stages after a test runner that pass its lines through unchanged
+# or keep a window of them. A stage that selects or rewrites lines (grep, sed,
+# awk, cut) means the model chose what to see, so nothing is filtered.
+WINDOW_STAGES = frozenset(("tail", "head", "tee", "cat"))
+SHELL_WORDS = frozenset(("{", "}", "then", "do", "else", "fi", "done", "!", "if", "elif", "while", "until"))
+SUBST = "\x00ork-subst\x00"
+SUBST_RE = re.compile(r"\$\(|<\(|>\(|`")
+HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def _strip_heredocs(command):
+    """``command`` without here-document bodies (text, never commands)."""
+    out = []
+    pending = []
+    for line in command.split("\n"):
+        if pending:
+            strip, word = pending[0]
+            if (line.lstrip("\t") if strip else line) == word:
+                pending.pop(0)
+            continue
+        out.append(line)
+        pending = [(m.group(1) == "-", m.group(3)) for m in HEREDOC_RE.finditer(line) if not line.lstrip().startswith("#")]
+    return "\n".join(out)
+
+
+def _replace_substitutions(command):
+    """``command`` with each ``$( )``, ``<( )``, ``>( )`` and backtick span
+    replaced by one placeholder word, or None when one is unbalanced. Their
+    output is captured, never shown, unless the runner's own argv holds one."""
+    out = []
+    i = 0
+    n = len(command)
+    quote = None
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        if ch == "'" and quote is None:
+            quote = "'"
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            quote = None if quote == '"' else '"'
+            out.append(ch)
+            i += 1
+            continue
+        match = SUBST_RE.match(command, i)
+        if match:
+            if match.group() == "`":
+                end = command.find("`", i + 1)
+                if end == -1:
+                    return None
+                i = end + 1
+            else:
+                depth = 1
+                j = match.end()
+                while j < n and depth:
+                    depth += {"(": 1, ")": -1}.get(command[j], 0)
+                    j += 1
+                if depth:
+                    return None
+                i = j
+            out.append(SUBST)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _words(command):
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()`\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return list(lexer)
+
+
+def _pipelines(words):
+    """Statements of ``words`` as lists of pipeline stages (argv lists).
+    Grouping and condition keywords are dropped, so ``if go test ./...; then``
+    is the statement ``go test ./...``."""
+    statements = [[[]]]
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if word and all(c in ";&|<>()`\n" for c in word):
+            if word[0] in "<>" or word in ("&>", "&>>"):
+                skip = True          # a redirection and its target
+            elif word == "||" or "|" not in word:
+                statements.append([[]])
+            else:
+                statements[-1].append([])
+            continue
+        if not statements[-1][-1] and word in SHELL_WORDS:
+            continue
+        statements[-1][-1].append(word)
+    result = []
+    for statement in statements:
+        stages = [stage for stage in statement if stage]
+        if stages:
+            result.append(stages)
+    return result
+
+
+ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+DURATION_RE = re.compile(r"\d+(?:\.\d+)?[smhd]?")
+
+
+def _unwrap(argv):
+    """``argv`` without leading assignments and wrappers that run their
+    arguments as a command (env, time, timeout, nice, uv run, npx...)."""
+    while argv:
+        head = argv[0].rsplit("/", 1)[-1].lower()
+        if ASSIGNMENT_RE.match(argv[0]):
+            argv = argv[1:]
+        elif head in ("time", "command", "exec", "nohup"):
+            argv = argv[1:]
+        elif head == "env":
+            argv = argv[1:]
+            while argv and (ASSIGNMENT_RE.match(argv[0]) or argv[0] in ("-i", "-")):
+                argv = argv[1:]
+        elif head == "nice":
+            argv = argv[1:]
+            if argv[:1] == ["-n"]:
+                argv = argv[2:]
+            elif argv and re.fullmatch(r"-n?\d+", argv[0]):
+                argv = argv[1:]
+        elif head in ("timeout", "gtimeout"):
+            argv = argv[1:]
+            while argv and argv[0].startswith("-"):
+                argv = argv[2:] if argv[0] in ("-s", "-k", "--signal", "--kill-after") else argv[1:]
+            if not argv or not DURATION_RE.fullmatch(argv[0]):
+                return []
+            argv = argv[1:]
+        elif head in ("uv", "poetry", "pipenv", "pdm", "hatch") and argv[1:2] == ["run"]:
+            argv = argv[2:]
+        elif head in ("npx", "bunx"):
+            argv = [w for w in argv[1:] if w not in ("-y", "--yes", "--no-install")]
+        elif head in ("pnpm", "yarn") and argv[1:2] in (["exec"], ["dlx"]):
+            argv = argv[2:]
+        elif re.fullmatch(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", head):
+            position = 1
+            while position < len(argv) and argv[position] in {"-B", "-I", "-S", "-E", "-s", "-u", "-q"}:
+                position += 1
+            if argv[position:position + 1] != ["-m"] or position + 1 >= len(argv):
+                return argv
+            return argv[position + 1:]
+        else:
+            return argv
+    return argv
+
+
+def _runner(argv):
+    """The test runner ``argv`` (unwrapped) starts, or None."""
+    if not argv:
+        return None
+    executable = argv[0].rsplit("/", 1)[-1].lower()
+    tail = argv[1:]
+    if executable in ("pytest", "pytest.exe", "py.test"):
+        return "pytest"
+    if executable in ("jest", "vitest", "mocha", "unittest"):
+        return executable
+    if executable == "node":
+        return "node:test" if any(w == "--test" or w.startswith("--test=") for w in tail) else None
     if executable == "go":
-        return tail[:1] == ["test"]
+        if tail[:1] != ["test"]:
+            return None
+        if any(w in ("-json", "--json", "-json=true") for w in tail):
+            return "go test -json"
+        return "go test -v" if any(w in ("-v", "--v", "-v=true", "-test.v") for w in tail) else "go test"
     if executable == "cargo":
-        return tail[:1] == ["test"] or tail[:2] == ["nextest", "run"]
-    if executable in {"npm", "yarn", "pnpm", "bun"}:
-        return tail[:1] in (["test"], ["t"]) or tail[:2] in (["run", "test"], ["run", "t"])
-    if executable in {"mvn", "mvnw", "gradle", "gradlew"}:
-        return "test" in tail
-    return False
+        return "cargo test" if tail[:1] == ["test"] or tail[:2] == ["nextest", "run"] else None
+    if executable == "dotnet":
+        return "dotnet test" if tail[:1] == ["test"] else None
+    if executable in ("npm", "yarn", "pnpm", "bun"):
+        while tail and tail[0] in ("-s", "--silent", "-r", "--recursive"):
+            tail = tail[1:]
+        script = tail[1:2] if tail[:1] == ["run"] else tail[:1]
+        if script and (script[0] in ("test", "t") or script[0].startswith("test:")):
+            return "npm test"
+        return None
+    if executable in ("mvn", "mvnw", "gradle", "gradlew"):
+        return executable.rstrip("w") if "test" in tail else None
+    return None
 
 
-def filter_test_output(text, checked=False):
+def _window(argv):
+    executable = argv[0].rsplit("/", 1)[-1].lower()
+    if executable not in WINDOW_STAGES:
+        return False
+    # ``cat file`` adds that file's text; only a bare cat passes its input on.
+    return executable != "cat" or all(w.startswith("-") for w in argv[1:])
+
+
+def test_runners(command, depth=0):
+    """The test runners whose output a Bash ``command`` returns, in order:
+    a tuple of labels (``"go test -v"``, ``"pytest"``, ``"node:test"``...),
+    empty when it runs none.
+
+    A statement runs a runner when its executable, after assignments and
+    wrappers (``env``, ``timeout``, ``uv run``, ``npx``, ``python -m``...),
+    is one. Other statements may sit beside it (``cd``, ``go vet``, a
+    here-document): ``filter_test_output`` then applies only these runners'
+    pass patterns, so their lines survive unless they have a runner's exact
+    shape. The command is not classified (empty) when a runner's output is
+    piped into anything but ``tail``, ``head``, ``tee`` or a bare ``cat``
+    (the model chose which lines to see), when a runner's own arguments hold a
+    command substitution, or when the shell text cannot be parsed."""
+    if not isinstance(command, str) or depth > 2:
+        return ()
+    text = _replace_substitutions(_strip_heredocs(command))
+    if text is None:
+        return ()
+    text = "\n".join(line for line in text.split("\n") if not line.lstrip().startswith("#"))
+    try:
+        words = _words(text)
+    except ValueError:
+        return ()
+    found = []
+    for stages in _pipelines(words):
+        argv = _unwrap(stages[0])
+        if argv and argv[0].rsplit("/", 1)[-1].lower() in ("bash", "sh", "zsh") and len(argv) == 3 \
+                and argv[1] in ("-c", "-lc", "-ec"):
+            labels = test_runners(argv[2], depth + 1)
+        else:
+            label = _runner(argv)
+            if label is not None and any(SUBST in w for w in argv):
+                return ()
+            labels = (label,) if label is not None else ()
+        if labels:
+            if not all(_window(stage) for stage in stages[1:]):
+                return ()
+            found.extend(label for label in labels if label not in found)
+    return tuple(found)
+
+
+def test_runner(command):
+    """The first of ``test_runners(command)``, or None."""
+    runners = test_runners(command)
+    return runners[0] if runners else None
+
+
+# Per-runner pass and progress lines. ``filter_test_output(runner=...)`` uses
+# only the patterns of the runners the command ran, so a line another command
+# in the same Bash call printed is dropped only if it has that runner's exact
+# shape. Progress lines (build steps, restore notices) say nothing a passing
+# or failing run needs. Failure blocks, diagnostics, skip evidence and
+# summaries never match these.
+_GO_PASS = (r"=== (?:RUN|PAUSE|CONT)\s+\S+", r"--- PASS: .*", r"PASS",
+            r"ok\s+\S+\s+(?:\(cached\)|[\d.]+s)(?:\s+coverage:.*)?")
+_PYTEST_PASS = (r"\S+\.py(?:::\S+)?\s+PASSED(?:\s+\[\s*\d+%\])?", r"\S+\.py\s+[.]+(?:\s+\[\s*\d+%\])?",
+                r"PASSED \S+\.py::\S+", r"[.]+(?:\s+\[\s*\d+%\])?")
+_UNITTEST_PASS = (r"\S+ \([\w.]+\)(?: \S.*)? \.\.\. ok", r"[.]+")
+_JS_PASS = (r"(?:✓|✔|√)\s.*", r"PASS\s+\S+(?:\s+\([\d.]+\s*m?s\))?", r"ok \d+ - .*")
+_CARGO_PASS = (r"test \S+ \.\.\. ok", r"PASS \[\s*[\d.]+s\]\s+\S.*")
+_CARGO_PROGRESS = (r"(?:Compiling|Downloaded|Downloading|Fresh|Checking|Locking|Updating|Blocking|Adding)\s+\S.*",)
+_DOTNET_PASS = (r"Passed\s+\S.*\[[^\]\n]*\]",)
+_DOTNET_PROGRESS = (r"Determining projects to restore\.\.\.", r"All projects are up-to-date for restore\.",
+                    r"Restored \S+ \(in [^)]*\)\.", r"\S+ -> \S+\.dll",
+                    r"Starting test execution, please wait\.\.\.",
+                    r"A total of \d+ test files? matched the specified pattern\.")
+_MAVEN_PASS = (r"\[INFO\] Tests run: \d+, Failures: 0, Errors: 0, Skipped: 0(?:\D.*)?",)
+_GRADLE_PASS = (r"\S+(?: > \S+)* PASSED",)
+RUNNER_PATTERNS = {
+    "go test": (_GO_PASS, ()), "go test -v": (_GO_PASS, ()), "go test -json": (_GO_PASS, ()),
+    "pytest": (_PYTEST_PASS, ()), "unittest": (_UNITTEST_PASS, ()),
+    "jest": (_JS_PASS, ()), "vitest": (_JS_PASS, ()), "mocha": (_JS_PASS, ()), "node:test": (_JS_PASS, ()),
+    # A package script runs whichever runner the project chose.
+    "npm test": (_JS_PASS + _PYTEST_PASS[:3] + _GO_PASS[:2] + _CARGO_PASS[:1], ()),
+    "cargo test": (_CARGO_PASS, _CARGO_PROGRESS), "dotnet test": (_DOTNET_PASS, _DOTNET_PROGRESS),
+    "mvn": (_MAVEN_PASS, ()), "gradle": (_GRADLE_PASS, ()),
+}
+_PATTERN_CACHE = {}
+
+
+def _runner_patterns(runner):
+    """(pass regex, progress regex or None) for a runner label or a tuple of them."""
+    labels = (runner,) if isinstance(runner, str) else tuple(runner)
+    if labels not in _PATTERN_CACHE:
+        passes, progress = [], []
+        for label in labels:
+            p, q = RUNNER_PATTERNS.get(label, ((), ()))
+            passes.extend(x for x in p if x not in passes)
+            progress.extend(x for x in q if x not in progress)
+        _PATTERN_CACHE[labels] = (
+            re.compile(r"^\s*(?:%s)\s*$" % "|".join(passes)) if passes else None,
+            re.compile(r"^\s*(?:%s)\s*$" % "|".join(progress)) if progress else None)
+    return _PATTERN_CACHE[labels]
+
+
+TAP_SUBTEST_RE = re.compile(r"^(\s*)# Subtest: (.+?)\s*$")
+TAP_OK_RE = re.compile(r"^(\s*)ok \d+ - (.+?)\s*$")
+TAP_YAML_KEYS_RE = re.compile(r"^\s*(?:duration_ms|type):\s*\S+\s*$")
+GO_JSON_PREFIX_RE = re.compile(r'^\{"(?:Time|Action|ImportPath)":')
+
+
+def is_go_test_json(text):
+    """``text`` is ``go test -json`` output: every non-blank line an event."""
+    lines = [line for line in text.split("\n") if line.strip()]
+    return bool(lines) and all(GO_JSON_PREFIX_RE.match(line) for line in lines[:50])
+
+
+def _go_json_drops(lines):
+    """Indices of ``go test -json`` events about tests that passed, and of
+    run/pause/cont/start events. Package results, failures, skips, build
+    output and anything unparsable stay."""
+    import json
+    events = []
+    passed = set()
+    for i, line in enumerate(lines):
+        try:
+            event = json.loads(line) if line.startswith("{") else None
+        except ValueError:
+            event = None
+        if not isinstance(event, dict):
+            events.append(None)
+            continue
+        events.append(event)
+        if event.get("Action") == "pass" and event.get("Test"):
+            passed.add((event.get("Package"), event.get("Test")))
+    drops = set()
+    for i, event in enumerate(events):
+        if event is None:
+            continue
+        action, test = event.get("Action"), event.get("Test")
+        if action in ("run", "pause", "cont", "start"):
+            drops.add(i)
+        elif test and (event.get("Package"), test) in passed:
+            output = event.get("Output")
+            if action == "pass" or (action == "output" and isinstance(output, str) and not mandatory_line(output)):
+                drops.add(i)
+    return drops
+
+
+def _tap_drops(lines, skip_evidence):
+    """Indices of node:test TAP lines about tests that passed: ``# Subtest``
+    headers and the duration-only YAML block after each ``ok``."""
+    drops = set()
+    open_subtests = {}
+    for i, line in enumerate(lines):
+        sub = TAP_SUBTEST_RE.match(line)
+        if sub:
+            open_subtests.setdefault((sub.group(1), sub.group(2)), []).append(i)
+            continue
+        ok = TAP_OK_RE.match(line)
+        if not ok or i in skip_evidence:
+            continue
+        header = open_subtests.get((ok.group(1), ok.group(2)))
+        if header:
+            drops.add(header.pop())
+        j = i + 1
+        if j < len(lines) and lines[j].strip() == "---":
+            k = j + 1
+            while k < len(lines) and TAP_YAML_KEYS_RE.match(lines[k]):
+                k += 1
+            if k < len(lines) and lines[k].strip() == "..." and k > j + 1:
+                drops.update(range(j, k + 1))
+    return drops
+
+
+def filter_test_output(text, checked=False, runner=None):
     """Drop lines that only report a passing test. Returns ``(text, omitted)``.
 
     Nothing else is removed: failure blocks, errors, summaries and anything
-    unrecognised stay. JSON output (``go test -json``) is left alone.
-    ``checked`` is as for ``trim_text``.
+    unrecognised stay. ``checked`` is as for ``trim_text``.
+
+    ``runner`` is ``test_runners``' result for the command, when known. Then
+    only those runners' pass patterns apply, their progress lines go too,
+    ``go test -json`` events of passing tests are dropped (every other event
+    line stays verbatim), and node:test's TAP subtest headers and timing
+    blocks of passing tests go with their ``ok`` lines. Without it, the
+    generic patterns apply and JSON output is left alone.
     """
-    if not checked and unsupported_line_format(text):
+    labels = () if not runner else (runner,) if isinstance(runner, str) else tuple(runner)
+    go_json = any(label.startswith("go test") for label in labels) and is_go_test_json(text)
+    if not go_json and not checked and unsupported_line_format(text):
         return text, 0
     lines = strip_ansi(text).split("\n")
     first = next((line for line in lines if line.strip()), "")
-    if first.lstrip().startswith("{"):
+    if first.lstrip().startswith("{") and not go_json:
         return text, 0
+    if runner:
+        pass_re, progress_re = _runner_patterns(runner)
+    else:
+        pass_re, progress_re = PASS_LINE_RE, None
+    extra_drops = _go_json_drops(lines) if go_json else set()
     # A small set can confirm a fix, including parameterized cases. Preserve
     # those names through both filtering and subsequent budget trimming.
     kept_pytest = _small_pytest_indices(lines)
@@ -418,15 +761,26 @@ def filter_test_output(text, checked=False):
     # skip evidence matches SKIP_LINE_RE as it is. Only those lines are
     # checked with the regexes.
     maybe_skip = set(_mandatory_indices(lines))
+    if "node:test" in labels or "npm test" in labels:
+        skip_evidence = {i for i in maybe_skip if SKIP_LINE_RE.search(lines[i])}
+        extra_drops |= _tap_drops(lines, skip_evidence)
     out = []
     omitted = 0
+    progress = 0
     collapsed = False
     for i, line in enumerate(lines):
+        skip = i in maybe_skip and SKIP_LINE_RE.search(NO_SKIPS_RE.sub("", line))
         # The pass pattern first: only a passing line needs the other tests (#190).
-        if (PASS_LINE_RE.match(line) and i not in kept_pytest
-                and not (i in go_activity and i not in passed_go_activity)
-                and not (i in maybe_skip and SKIP_LINE_RE.search(NO_SKIPS_RE.sub("", line)))):
+        if (pass_re is not None and pass_re.match(line) and i not in kept_pytest
+                and not (i in go_activity and i not in passed_go_activity) and not skip):
             omitted += 1
+            continue
+        if i in extra_drops:
+            omitted += 1
+            continue
+        if progress_re is not None and progress_re.match(line) and i not in maybe_skip:
+            omitted += 1
+            progress += 1
             continue
         if not line.strip() and out and not out[-1].strip():
             collapsed = True
@@ -435,7 +789,7 @@ def filter_test_output(text, checked=False):
     if omitted < MIN_FILTER_LINES:
         return text, 0
     out.append(filter_note(omitted, strip_ansi(text) != text, collapsed,
-                           any(SUMMARY_LINE_RE.search(line) for line in out)))
+                           any(SUMMARY_LINE_RE.search(line) for line in out), progress=bool(progress)))
     return "\n".join(out), omitted
 
 
@@ -446,26 +800,29 @@ def filter_test_output(text, checked=False):
 # repeated blank lines collapsed when that happened, "including the summary"
 # only when a summary line is present. The full output stays saved and named
 # by the caller's "Full output" line.
-FILTER_NOTE_RE = re.compile(r"… \[Ork Meter: (\d+) passing-test lines not shown; [^\]\n]*\]")
+FILTER_NOTE_RE = re.compile(r"… \[Ork Meter: (\d+) passing-test (and progress )?lines not shown; [^\]\n]*\]")
 SUMMARY_LINE_RE = re.compile(
     r"\b\d+ (?:passed|failed|errors?|skipped)\b"                   # pytest, mocha
     r"|^(?:Tests|Test Suites):\s"                                 # jest, vitest
     r"|^test result: "                                            # cargo
     r"|^\[INFO\] Tests run: \d+"                                  # maven
     r"|^(?:ok|FAIL|PASS)(?:\s|$)"                                  # go
+    r"|^(?:Passed|Failed)!\s"                                      # dotnet test
+    r"|^(?:ℹ|#) (?:tests|pass|fail) \d+"                            # node:test
 )
 
 
-def filter_note(omitted, ansi=False, collapsed=False, summary=False):
+def filter_note(omitted, ansi=False, collapsed=False, summary=False, progress=False):
     changes = [change for change, done in (("colour codes removed", ansi), ("repeated blank lines collapsed", collapsed))
                if done]
-    return ("… [Ork Meter: %d passing-test lines not shown; every other line is shown%s%s]"
-            % (omitted, " (%s)" % ", ".join(changes) if changes else "", ", including the summary" if summary else ""))
+    return ("… [Ork Meter: %d passing-test %slines not shown; every other line is shown%s%s]"
+            % (omitted, "and progress " if progress else "", " (%s)" % ", ".join(changes) if changes else "",
+               ", including the summary" if summary else ""))
 
 
 def after_trim(text):
     """``text`` (filtered, then trimmed further, stdout or stderr) with the
     filter's note no longer claiming that every other line is shown."""
     return FILTER_NOTE_RE.sub(
-        lambda match: "… [Ork Meter: %s passing-test lines not shown; other lines not shown where marked]"
-        % match.group(1), text)
+        lambda match: "… [Ork Meter: %s passing-test %slines not shown; other lines not shown where marked]"
+        % (match.group(1), match.group(2) or ""), text)

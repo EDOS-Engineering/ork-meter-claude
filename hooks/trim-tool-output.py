@@ -138,9 +138,19 @@ def passes_through(ctx, response, command):
     stderr = response.get("stderr")
     if not isinstance(stdout, str) or not isinstance(stderr, str):
         return True
-    if trimmer.unsupported_line_format(stdout) or trimmer.unsupported_line_format(stderr):
+    if (trimmer.unsupported_line_format(stdout) and not go_test_json(ctx, command, stdout)) \
+            or trimmer.unsupported_line_format(stderr):
         return True
     return bool(response.get("isImage") or response.get("backgroundTaskId"))
+
+
+def go_test_json(ctx, command, stdout):
+    """``go test -json`` output from a command the test filter may reduce: its
+    events are filtered line by line, verbatim; no other reducer touches it
+    (``trim_text`` declines JSON)."""
+    return (features.enabled(ctx.env, "test_filter")
+            and any(label.startswith("go test") for label in trimmer.test_runners(command))
+            and trimmer.is_go_test_json(stdout))
 
 
 def deliver_bash(ctx, response, budget, command, name, full):
@@ -169,22 +179,32 @@ def reduce_bash(ctx, response, budget, command, stdout, stderr, original, full_p
     ``passes_through`` has checked the format of stdout and stderr; only a
     filtered stdout is new text that the trimmer must check again (#190)."""
     rows = []
-    stdout_checked = True
+    stdout_checked = stderr_checked = True
     omitted = 0
-    if features.enabled(ctx.env, "test_filter") and trimmer.is_test_command(command):
-        filtered, omitted = trimmer.filter_test_output(stdout, checked=True)
+    runners = trimmer.test_runners(command) if features.enabled(ctx.env, "test_filter") else ()
+    if runners:
+        # Both streams: jest and vitest report on stderr unless the command
+        # merges it. The row covers both, so it telescopes into the trim's.
+        filtered_out, out_omitted = trimmer.filter_test_output(stdout, checked=True, runner=runners)
+        filtered_err, err_omitted = trimmer.filter_test_output(stderr, checked=True, runner=runners)
+        omitted = out_omitted + err_omitted
         if omitted:
-            rows.append(ledger.test_filtered("Bash", trimmer.nbytes(stdout), trimmer.nbytes(filtered)))
-            stdout, stdout_checked = filtered, False
+            rows.append(ledger.test_filtered("Bash", trimmer.nbytes(stdout) + trimmer.nbytes(stderr),
+                                             trimmer.nbytes(filtered_out) + trimmer.nbytes(filtered_err)))
+            if out_omitted:
+                stdout, stdout_checked = filtered_out, False
+            if err_omitted:
+                stderr, stderr_checked = filtered_err, False
     total = trimmer.nbytes(stdout) + trimmer.nbytes(stderr)
     new_stdout, new_stderr = stdout, stderr
     if total > budget:
         err_budget = budget // 4
         if trimmer.nbytes(stderr) > err_budget:
-            new_stderr, _ = trimmer.trim_text(stderr, err_budget, checked=True)
+            new_stderr, _ = trimmer.trim_text(stderr, err_budget, checked=stderr_checked)
         new_stdout, _ = trimmer.trim_text(stdout, max(1024, budget - trimmer.nbytes(new_stderr)), checked=stdout_checked)
         if omitted and (new_stdout != stdout or new_stderr != stderr):
             new_stdout = trimmer.after_trim(new_stdout)
+            new_stderr = trimmer.after_trim(new_stderr)
         # A trim that changed nothing (every line kept is a mandatory line or
         # its context) is no stage: the filtered output is delivered over
         # budget rather than not at all (#200).
