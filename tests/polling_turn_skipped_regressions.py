@@ -464,6 +464,7 @@ class Ledger(unittest.TestCase):
         row = ledger.turn_skipped("Read", "poll", 61.23456, 90550, 30)
         self.assertEqual(row["tool"], "Read")
         self.assertEqual(list(row)[-5:], ["source", "waited_seconds", "context_tokens", FIELD, "requested_sleep_seconds"])
+        self.assertEqual((row["turns"], row["added_tokens"], row["est_output_tokens_avoided"]), (1, 0, 0))
         self.assertEqual((row["waited_seconds"], row["requested_sleep_seconds"]), (61.235, 30.0))
         self.assertTrue(ledger.valid_row(ledger.stamp(row, SID)))
         self.assertEqual(ledger.turn_skipped("Bash", "launch", 1, None)[FIELD], 0)

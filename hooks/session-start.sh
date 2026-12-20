@@ -88,11 +88,11 @@ nudge_interval=86400
 attempt_marker() { printf '%s/first-run-connect' "$CLAUDE_PLUGIN_DATA"; }
 nudge_marker() { printf '%s/first-run-connect-nudge' "$CLAUDE_PLUGIN_DATA"; }
 answer_file() { printf '%s/first-run-connect-answer' "$CLAUDE_PLUGIN_DATA"; }
-# How long, in tenths of a second, the first session waits for connect's
-# answer. The line saying the page is opening is printed only once connect
-# says it opened one ("setup_opened"); a slower connect still opens the page,
-# without the line. The hook's own limit is 5 s.
-answer_wait=25
+# How long, in seconds, the first session waits for connect's answer. The
+# line saying the page is opening is printed only once connect says it opened
+# one ("setup_opened"); a slower connect still opens the page, without the
+# line. The hook's own limit is 5 s.
+answer_wait=2.5
 auto_connect_off() {
   case "$(printf '%s' "${ORK_METER_AUTO_CONNECT:-}" | tr '[:upper:]' '[:lower:]')" in
     off | 0 | false | no) return 0 ;;
@@ -138,12 +138,18 @@ start_connect() {
 # 0 when connect answered, within $answer_wait, that it opened the setup page.
 # The answer is read once and removed.
 page_opened() {
-  local answer i opened=1
+  local answer timer opened=1
   answer=$(answer_file)
-  for ((i = 0; i < answer_wait; i++)); do
-    [ -e "$answer" ] && break
+  # The wait is timed by one sleep in the background, not by counting short
+  # sleeps: each of those is a fork, and on a loaded Mac 25 of them took over
+  # 4 s. Bash 3.2 (macOS) has no fractional read -t or clock to time it by.
+  sleep "$answer_wait" </dev/null >/dev/null 2>&1 &
+  timer=$!
+  while [ ! -e "$answer" ] && kill -0 "$timer" 2>/dev/null; do
     sleep 0.1
   done
+  kill "$timer" 2>/dev/null
+  wait "$timer" 2>/dev/null
   [ -e "$answer" ] || return 1
   grep -q '"state": *"setup_opened"' "$answer" 2>/dev/null && opened=0
   rm -f "$answer" 2>/dev/null

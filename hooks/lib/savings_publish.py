@@ -85,6 +85,7 @@ import time
 import cache_reads
 import ledger
 import session
+import turn_sizing
 
 DIRECTORY = "savings"
 VERSION = 1
@@ -118,6 +119,7 @@ CACHE_READ_BACKFILL_MARKER = "savings-cache-read-backfill"
 BACKFILL_MAX_STORES = SWEEP_MAX_STORES
 MAX_KINDS = 32
 MAX_FILE_BYTES = 8192   # what the runtime accepts
+LATER_READS_SECONDS = 0.3
 FIGURES = ("count", "bytes_avoided", "est_tokens_avoided")
 KIND_NAME = re.compile(r"[a-z_]{1,32}\Z")
 TS = re.compile(r"(\d{4}-\d\d-\d\d)T\d\d:\d\d:\d\dZ\Z")
@@ -180,6 +182,18 @@ def _document(rows, key, plugin_version, day=None):
     return {"v": VERSION, "plugin_version": plugin_version, "session_sha256": key, "day": day, "kinds": kinds}
 
 
+def output_tokens(rows):
+    """``{kind: tokens}``: the ``est_output_tokens_avoided`` of the ledger's
+    lines that carry it (``turn_skipped``: output the spared model calls
+    would have generated), counted once per tool call like every figure."""
+    out = {}
+    for row in ledger.split_duplicates(rows)[0]:
+        n = row.get(OUTPUT_FIELD)
+        if isinstance(row.get("kind"), str) and type(n) is int and n > 0:
+            out[row["kind"]] = min(cache_reads.MAX_TOKENS, out.get(row["kind"], 0) + n)
+    return out
+
+
 def documents(rows, session_id, plugin_version, reads=None, day=None):
     """``{file name: content}`` for ``rows``: ``document``'s file and, with
     ``reads`` (``cache_reads.days``), the cache re-reads on it for its day and
@@ -188,10 +202,13 @@ def documents(rows, session_id, plugin_version, reads=None, day=None):
     return _documents(rows, session_key(session_id), plugin_version, reads, day)
 
 
-def _documents(rows, key, plugin_version, reads=None, day=None):
+def _documents(rows, key, plugin_version, reads=None, day=None, outputs=None):
     main = _document(rows, key, plugin_version, day)
     if main is None:
         return {}
+    for kind, n in (outputs or {}).items():
+        if kind in main["kinds"] and type(n) is int and 0 < n <= cache_reads.MAX_TOKENS:
+            main["kinds"][kind][OUTPUT_FIELD] = n
     key = main["session_sha256"]
     out = {key + ".json": main}
     for day, kinds in sorted((reads or {}).items()):
@@ -218,7 +235,10 @@ def _documents(rows, key, plugin_version, reads=None, day=None):
 # and one that would refuse it (DisallowUnknownFields) does not.
 FIELD_TAG = b'json:"' + cache_reads.FIELD.encode("ascii") + b'"'
 FIELD_TAG_PREFIX = FIELD_TAG[:-1]   # also matches a tag with options (",omitempty")
+OUTPUT_FIELD = "est_output_tokens_avoided"
+OUTPUT_FIELD_TAG_PREFIX = b'json:"' + OUTPUT_FIELD.encode("ascii")
 RUNTIME_PROBE = "savings-runtime.json"
+OUTPUT_PROBE = "savings-runtime-output.json"
 RUNTIME_NAME = "ork-meter-plugin-runtime"
 SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
 _probed = {}
@@ -252,6 +272,10 @@ def _scan(binary, expected):
     """True when ``binary``'s SHA-256 is ``expected`` and it holds
     ``FIELD_TAG_PREFIX``; False when it lacks it; None when it isn't the
     verified runtime (scripts/runtime.sh would not run it either)."""
+    return _scan_for(binary, expected, FIELD_TAG_PREFIX)
+
+
+def _scan_for(binary, expected, FIELD_TAG_PREFIX):
     import hashlib
     digest, found, tail = hashlib.sha256(), False, b""
     with open(session.fs_path(binary), "rb") as fh:
@@ -297,6 +321,45 @@ def runtime_reads_cache_reads(env, plugin_root=None):
             session.write_json(probe, {"v": VERSION, "runtime_sha256": expected, "reads_cache_reads": found})
         except OSError:
             pass
+        return found
+    except Exception:
+        return False
+
+
+def runtime_reads_output_tokens(env, plugin_root=None):
+    """True only when the runtime this plugin runs can read and upload
+    ``est_output_tokens_avoided`` (contract revision 8): its verified binary
+    declares the field (``OUTPUT_FIELD_TAG``), as for the cache re-reads. A
+    runtime that declares it sends it only where the server accepts it. Until
+    then the figure stays in the ledger and goes out once such a runtime is
+    installed. False on any doubt. Never raises."""
+    try:
+        package = runtime_package(env, plugin_root)
+        if package is None:
+            return False
+        binary, manifest = package
+        with open(session.fs_path(manifest), "r", encoding="ascii") as fh:
+            expected = fh.read(100).strip()
+        if not SHA256_HEX.match(expected):
+            return False
+        if ("output", expected) in _probed:
+            return _probed[("output", expected)]
+        directory = data_dir(env)
+        probe = os.path.join(directory, OUTPUT_PROBE) if directory else None
+        known = session.read_json(probe) if probe else None
+        if (isinstance(known, dict) and known.get("runtime_sha256") == expected
+                and isinstance(known.get("reads_output_tokens"), bool)):
+            _probed[("output", expected)] = known["reads_output_tokens"]
+            return known["reads_output_tokens"]
+        found = _scan_for(binary, expected, OUTPUT_FIELD_TAG_PREFIX)
+        if found is None:
+            return False
+        _probed[("output", expected)] = found
+        if probe:
+            try:
+                session.write_json(probe, {"v": VERSION, "runtime_sha256": expected, "reads_output_tokens": found})
+            except OSError:
+                pass
         return found
     except Exception:
         return False
@@ -351,14 +414,15 @@ def _carries_reads(doc):
                                    for totals in doc["kinds"].values())
 
 
-def _never_less(doc, before, reads):
+def _never_less(doc, before, reads, outputs=False):
     """``doc`` with no figure below what ``before`` (the file it replaces)
     published, and ``before``'s kinds kept. The re-reads field is kept only
-    when ``reads``: a runtime that does not read it refuses the file."""
+    when ``reads``, the output-token field only when ``outputs``: a runtime
+    that does not read one refuses the file."""
     if before is None:
         return doc
     kinds = {kind: dict(totals) for kind, totals in doc["kinds"].items()}
-    fields = FIGURES + ((cache_reads.FIELD,) if reads else ())
+    fields = FIGURES + ((cache_reads.FIELD,) if reads else ()) + ((OUTPUT_FIELD,) if outputs else ())
     for kind, was in before["kinds"].items():
         if not isinstance(kind, str) or not KIND_NAME.match(kind) or not isinstance(was, dict):
             continue
@@ -419,6 +483,15 @@ def _publish_session(env, key, stores, plugin_version):
         total = reads.setdefault(day, {})
         for kind, n in kinds.items():
             total[kind] = min(cache_reads.MAX_TOKENS, total.get(kind, 0) + n)
+    # The spared calls' additions, re-read by every later call until the next
+    # compaction (hooks/lib/turn_sizing.py): counted again at each publish, so
+    # they grow with the session.
+    for day, kinds in turn_sizing.later_reads(stores, time.monotonic() + LATER_READS_SECONDS).items():
+        total = reads.setdefault(day, {})
+        for kind, n in kinds.items():
+            if _figure(n):
+                total[kind] = min(cache_reads.MAX_TOKENS, total.get(kind, 0) + n)
+    outputs = output_tokens(rows) if runtime_reads_output_tokens(env) else None
     if reads and not runtime_reads_cache_reads(env):
         reads = None   # kept in the session stores until the runtime reads them
     folder = os.path.join(directory, DIRECTORY)
@@ -426,14 +499,14 @@ def _publish_session(env, key, stores, plugin_version):
     wrote = False
     with session._lock(os.path.join(directory, PUBLISH_LOCK), wait=PUBLISH_LOCK_WAIT):
         before = _published(main, key)
-        for name, doc in _documents(rows, key, plugin_version, reads, before and before["day"]).items():
+        for name, doc in _documents(rows, key, plugin_version, reads, before and before["day"], outputs).items():
             target = os.path.join(folder, name)
             was = before if target == main else _published(target, key)
             # Re-reads already published stay when the stores no longer reach
             # them (a store deleted from the temp directory), like every
             # other figure, as long as the runtime still reads the field.
             keep = bool(reads) or (_carries_reads(was) and runtime_reads_cache_reads(env))
-            doc = _never_less(doc, was, keep)
+            doc = _never_less(doc, was, keep, outputs is not None)
             if len(json.dumps(doc, sort_keys=True)) < MAX_FILE_BYTES:
                 wrote = _write(target, doc) or wrote
     return wrote

@@ -55,12 +55,22 @@ same(ledger.stale_guard_continued(262000, 731), dict(common("UserPromptSubmit", 
 # stays in hook telemetry (tests/polling_turn_skipped_regressions.py has the settled/unsettled cases).
 assert not any(hasattr(ledger, n) for n in ("polling_launched", "polling_collected", "polling_shortened"))
 assert not any(k.startswith("polling_") for k in ledger.KINDS)
-same(ledger.turn_skipped("Read", "poll", 61.23456, 90550, 30), dict(common("Read", "turn_skipped", 0, 0, 0, 0), source="poll",
+same(ledger.turn_skipped("Read", "poll", 61.23456, 90550, 30), dict(common("Read", "turn_skipped", 0, 0, 0, 0), turns=1,
+     added_tokens=0, est_output_tokens_avoided=0, source="poll",
      waited_seconds=61.235, context_tokens=90550, est_cache_read_tokens_avoided=90550, requested_sleep_seconds=30.0))
-same(ledger.turn_skipped("Bash", "launch", 12, 90550.0), dict(common("Bash", "turn_skipped", 0, 0, 0, 0), source="launch",
+same(ledger.turn_skipped("Bash", "launch", 12, 90550.0), dict(common("Bash", "turn_skipped", 0, 0, 0, 0), turns=1,
+     added_tokens=0, est_output_tokens_avoided=0, source="launch",
      waited_seconds=12.0, context_tokens=90550, est_cache_read_tokens_avoided=90550))
-same(ledger.turn_skipped("Bash", "launch", 12, None), dict(common("Bash", "turn_skipped", 0, 0, 0, 0), source="launch",
+same(ledger.turn_skipped("Bash", "launch", 12, None), dict(common("Bash", "turn_skipped", 0, 0, 0, 0), turns=1,
+     added_tokens=0, est_output_tokens_avoided=0, source="launch",
      waited_seconds=12.0, context_tokens=0, est_cache_read_tokens_avoided=0))
+# Sized from earlier polls of the session (hooks/lib/turn_sizing.py): n calls, each adding A
+# and generating O tokens, at context C: n*C + A*n(n-1)/2 re-reads, n*A tokens, n*O output.
+same(ledger.turn_skipped("Bash", "poll", 100, 50000, 30, {"turns": 3, "added_tokens": 400, "output_tokens": 120,
+                                                           "cadence_seconds": 40.0}),
+     dict(common("Bash", "turn_skipped", 0, 0, 0, 0), est_tokens_avoided=1200, turns=3, added_tokens=400,
+          est_output_tokens_avoided=360, source="poll", waited_seconds=100.0, context_tokens=50000,
+          est_cache_read_tokens_avoided=151200, requested_sleep_seconds=30.0, cadence_seconds=40.0))
 assert [k for k, v in ledger.KINDS.items() if ledger.REALISED_FIELD in v.fields] == ["cache_miss_prevented", "turn_skipped"]
 same(ledger.context_nudge_accepted(130000, "s-1", "compact"), dict(common("SessionStart", "context_nudge_accepted", 0, 0, 0, 0),
      context_tokens=130000, nudged_session_id="s-1", action="compact"))
@@ -97,7 +107,8 @@ samples = {"trimmed": [("Bash", 9, 1)], "test_filtered": [("Bash", 9, 1)], "dedu
            "context_nudge": [(130000,)], "context_nudge_accepted": [(130000, "s", "clear"), (190000, "s", "compact")],
            "policy_fallback": [("ValueError",)],
            "stale_guard": [(262000, 730)], "stale_guard_continued": [(262000, 731.9)],
-           "turn_skipped": [("Bash", "poll", 61.2, 90550, 30), ("Bash", "launch", 12, 90550)]}
+           "turn_skipped": [("Bash", "poll", 61.2, 90550, 30), ("Bash", "launch", 12, 90550),
+                            ("Bash", "poll", 100, 50000, 30, {"turns": 3, "added_tokens": 400, "output_tokens": 120, "cadence_seconds": 40.0})]}
 assert set(samples) == set(k.constructor for k in ledger.KINDS.values()), "a constructor without a sample here"
 built = {}
 for name, calls in samples.items():
@@ -112,8 +123,9 @@ for name, calls in samples.items():
         required = [f for f in k.fields if f not in k.optional]
         assert extra[:len(required)] == required and set(extra) <= set(k.fields), (name, extra, k.fields)
         built.setdefault(row["kind"], set()).update(extra)
-        if k.counts == "count":
-            assert row["bytes_before"] == row["bytes_after"] == row["est_tokens_avoided"] == 0, row
+        if k.counts == "count":   # a sized turn_skipped: the context the spared calls add, turns*added_tokens
+            assert row["bytes_before"] == row["bytes_after"] == 0, row
+            assert row["est_tokens_avoided"] == row.get("turns", 0) * row.get("added_tokens", 0), row
         if k.counts == "measured" and len(args) < 4:
             assert row["bytes_before"] == row["bytes_after"] == 0 and row["est_tokens_avoided"] == args[0] - args[1] > 0, row
             assert ledger.REALISED_FIELD not in row, row

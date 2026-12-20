@@ -292,7 +292,7 @@ cat > "$first/hooks/py.sh" <<SCRIPT
 if [ -e "$tmp/configured-origin" ]; then cat "$tmp/configured-origin"; else printf '\n\n'; fi
 SCRIPT
 # How the stub connect answers ($tmp/connect.mode): opened (default), refused,
-# slow (opened, after 4 s, longer than the hook waits).
+# slow (opened, after 8 s: well past the hook's 2.5 s wait, however slow the runner).
 # Detached children get a scrubbed environment, so the paths are baked in.
 cat > "$first/scripts/runtime.sh" <<SCRIPT
 #!/usr/bin/env bash
@@ -310,7 +310,7 @@ case "\$1" in
         printf '%s\n' "\$*" >> "$tmp/connect.log"; env > "$tmp/connect.env"; pwd > "$tmp/connect.pwd"
         case "\$(cat "$tmp/connect.mode" 2>/dev/null)" in
           refused) printf '%s\n' '{"error":"origin_conflict","message":"refused"}'; exit 1 ;;
-          slow) sleep 4 ;;
+          slow) sleep 8 ;;
         esac
         printf '%s\n' '{"destination":"https://orkmeter.com","message":"m","state":"setup_opened"}' ;;
       --install) printf '%s\n' "\$2" >> "$tmp/install.log" ;;
@@ -456,8 +456,9 @@ started=$(now)
 output=$(desktop first_hook "$data")
 elapsed=$(python3 -c "print(round($(now) - $started, 2))")
 expect "slow connect: no opening line" "$output" ""
-# Its 2.5 s wait plus the hook's own work (about 1.1 s on Windows runners),
-# inside Claude Code's 5 s hook limit.
+# Its 2.5 s wait, timed by the clock and not by a count of sleeps (each one a
+# fork, slow on a loaded macOS runner), plus the hook's own work (about 1.1 s
+# on Windows runners), inside Claude Code's 5 s hook limit.
 check "slow connect: the hook gave up waiting (${elapsed} s, under 4.5 s)" python3 -c "import sys; sys.exit(0 if $elapsed < 4.5 else 1)"
 check "slow connect: started" wait_launches 1
 rm -f "$tmp/connect.mode"

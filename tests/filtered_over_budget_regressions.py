@@ -178,6 +178,25 @@ class ChargeNote(unittest.TestCase):
                                                ledger.trimmed("Bash", 8900, 8800)], 200))
 
 
+def both_streams(rows, stderr):
+    """``rows`` with each test_filter row covering stdout and stderr, as it
+    has since 0.5.15 (the filter also reads stderr): the same saving, with
+    the unfiltered stderr's bytes on both sides. A reconciled row's
+    ``bytes_after`` (native_text.reconcile_records, shared by both hooks)
+    already counts the emitted stderr."""
+    extra = trimmer.nbytes(stderr)
+    out = []
+    for row in rows:
+        if row.get("kind") == "test_filter" and extra:
+            after = row["bytes_after"] + (0 if row.get("native_text_boundary_reconciled") else extra)
+            row = dict(row, bytes_before=row["bytes_before"] + extra, bytes_after=after)
+            row["est_tokens_before"] = ledger.est_tokens(row["bytes_before"])
+            row["est_tokens_after"] = ledger.est_tokens(row["bytes_after"])
+            row["est_tokens_avoided"] = max(0, row["est_tokens_before"] - row["est_tokens_after"])
+        out.append(row)
+    return out
+
+
 class Differential(Harness):
     """Every reply the hook gave before #200 is unchanged, byte for byte."""
 
@@ -203,7 +222,7 @@ class Differential(Harness):
             after = self.invoke(current, text, stderr, command, env)
             if before[0]:
                 replied += 1
-                self.assertEqual(after, before)
+                self.assertEqual(after, (before[0], both_streams(before[1], stderr)))
             elif after[0]:
                 newly += 1
         # The corpus exercises both: unchanged replies, and results only the fix delivers.

@@ -19,13 +19,22 @@ class CommandCapture(StoreCase):
     def test_test_filter_classifies_the_executable_not_arguments_or_shell_tails(self):
         import trimmer
         for command in ("cat pytest.log", "echo pytest", "python -c 'print(\" go test \" )'",
-                        "pytest\ncat report.txt", "pytest |cat report.txt", "pytest -q&&cat report.txt",
-                        'pytest "$(cat report.txt)"', 'pytest "`cat report.txt`"'):
+                        "pytest |cat report.txt", "pytest | grep PASSED", "go test ./... 2>&1 | grep -E 'ok|FAIL'",
+                        'pytest "$(cat report.txt)"', 'pytest "`cat report.txt`"',
+                        "git commit -F - <<'EOF'\ngo test ./... passes\nEOF",
+                        'gh pr create --body "go test ./... passes"', 'd=$(go test ./... 2>&1); echo "$d" | head'):
             with self.subTest(command=command):
                 self.assertFalse(trimmer.is_test_command(command))
         for command in ("go test -v ./...", "python3.12 -I -m pytest -v", "cargo nextest run",
                         "npm run test", "npx vitest", "mvn -q test", "./gradlew test",
-                        "cd project && pytest -v", "bash -lc 'pytest -v'", "pytest 'test.py::test[a|b]'"):
+                        "cd project && pytest -v", "bash -lc 'pytest -v'", "pytest 'test.py::test[a|b]'",
+                        # A statement beside the run: the filter then applies
+                        # only the runner's own pass patterns (test_runners).
+                        "pytest\ncat report.txt", "pytest -q&&cat report.txt",
+                        "cd pkg && gofmt -l .; go vet ./... && go test ./... 2>&1 | tail -40",
+                        'S=$(mktemp -d); GOFLAGS=-count=1 timeout 300 go test -json ./x 2>&1 | tail -n 80; echo "exit $?"',
+                        "node --test scripts/a.test.mjs", "dotnet test --nologo", "uv run pytest -q",
+                        "pnpm test -- --run", "if go test ./x; then echo green; fi"):
             with self.subTest(command=command):
                 self.assertTrue(trimmer.is_test_command(command))
 

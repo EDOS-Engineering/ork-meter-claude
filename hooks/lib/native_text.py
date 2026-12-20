@@ -242,9 +242,9 @@ def reconcile_records(payload, reply, rows):
     row = eligible[-1]
     size = None
     if tool == 'Bash' and isinstance(output.get('stdout'), str) and isinstance(output.get('stderr'), str):
-        size = len(output['stdout'].encode('utf-8'))
-        if row['kind'] != 'test_filter':
-            size += len(output['stderr'].encode('utf-8'))
+        # Every Bash row covers stdout and stderr (a test_filter row has since
+        # 0.5.15; stderr is unchanged when only stdout was filtered).
+        size = len(output['stdout'].encode('utf-8')) + len(output['stderr'].encode('utf-8'))
     elif tool == 'Read' and isinstance(output.get('file'), dict):
         content = output['file'].get('content')
         if isinstance(content, str):
