@@ -725,6 +725,27 @@ The reader ignores, silently, any file that breaks one of these rules, so `tests
 
 Without Ork Meter Plus (below), `features` is empty: gated levers are reported as off.
 
+### Optimization state file (`hooks/lib/features.py`, ork-meter #1003)
+
+Plugin contract revision 9 puts the plugin's optimization state on each usage record, so savings reporting can tell usage with the levers on from usage without them. The plugin decides the state; the ork-meter helper reads it when it queues a usage delta and sends it as `optimizations` (only to a server whose `/auth/config` answers `usage_optimizations: true`). Wherever the active-lever file is written (every `SessionStart` and `SessionEnd`, and from each hook when the state changed or the file is an hour old), the plugin also writes `optimizations-claude-code.json`, compact, directory 0700, file 0600, at most 4096 bytes, through a temporary file renamed into place:
+
+```json
+{"client":"claude-code","optimizations":"active","plugin_version":"0.5.15","updated_at":"2026-12-22T12:00:00Z"}
+```
+
+`optimizations` is the first of these that applies to the session's effective environment (the gate, the session pin and the reducer circuit, as its levers run):
+
+| Value | When |
+|---|---|
+| `not_entitled` | The gate is not entitled: not connected, a policy envelope that does not verify or has expired, or no entitlement. |
+| `off_policy` | Entitled, but the governing signed policy turns none of the reducing levers on (`features.REDUCING_FEATURES`: the automatic levers; `haiku_agents` and `audit` do not count, since no mode or switch stops them). |
+| `off_local` | The policy turns one on, but this computer turned every one of those off: `ORK_METER_MODE` off or shadow, an opt-out or project setting, the reducer circuit, or a session pin that could not be used. |
+| `active` | At least one reducing lever is on. |
+
+MCP optimizations are `trim`'s `record_handles` switch, not a lever, so they never decide the state alone: a policy that turns only them on is `off_policy`, and with `trim` opted out it is `off_local`. A plugin disabled in Claude Code runs no hook, so it writes nothing; the helper ignores a file older than 24 hours.
+
+The directory is the one ork-meter `internal/pluginstate.DefaultPath` names, resolved by the same rule (`features.reader_state_dir`): `$XDG_STATE_HOME/ork-meter` when that is absolute by Go's rule for the platform (on Windows a drive letter and separator, or a UNC path), else `<home>/.local/state/ork-meter`, where home is `USERPROFILE` on Windows and `HOME` elsewhere. Without either, nothing is written. Each session also keeps its own state in `session-optimizations/<sha256(session_id)>.json`, and the file the helper reads holds the most active state of the live sessions (by the active-lever file's rule for "live"), so parallel sessions never mark usage inactive that one of them could have reduced. A failed write is ignored: the hook's work and reply are unchanged. `tests/optimizations_state_regressions.py` covers each value, the path per platform, the file's shape, permissions, atomic replacement, the size bound, parallel sessions and failure.
+
 ### Ork Meter Plus gate (`hooks/lib/entitlement.py`, ork-meter #261/#264)
 
 The savings levers are an Ork Meter Plus feature; free Ork Meter is visibility only. The plugin runtime asks the platform (`GET /v1/entitlement`) at most every 15 minutes and keeps the answer in `$CLAUDE_PLUGIN_DATA/entitlement.json`, owner-only, with exactly `{"optimize", "state", "until", "checked_at"}`; `state` is `promo`, `trial`, `active`, `past_due` or `free`. The hooks never touch the network. `features.gate` reads that file for the live environment of every hook (`hooks/lib/hook.py`, after the session policy is bound and before the reducer circuit) and for `scripts/command.py`:

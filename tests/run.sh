@@ -19,6 +19,12 @@ cd "$(dirname "$0")/.."
 for name in $(compgen -e); do
   case "$name" in ORK_METER_*) unset "$name" ;; esac
 done
+# Nor write the developer's own plugin state: the Ork Meter helper reads the
+# lever and optimization-state files (#1003) from $XDG_STATE_HOME/ork-meter,
+# and hook tests that take this environment would write theirs there.
+state=$(mktemp -d)
+trap 'rm -rf "$state"' EXIT
+export XDG_STATE_HOME="$state"
 
 pass=0
 fail=0

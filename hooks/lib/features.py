@@ -51,7 +51,9 @@ one (#131).
 import collections
 import hashlib
 import json
+import ntpath
 import os
+import posixpath
 import re
 import time
 
@@ -653,6 +655,7 @@ def write_features_file(env=None, plugin_root=None, session_id=None, ended=False
             sets.append(set(payload["features"]))
         listed = sorted(set.intersection(*sets)) if sets else payload["features"]
         session.write_json(path, dict(payload, features=listed))
+    publish_optimizations(env, plugin_root, session_id, ended)
     return path
 
 
@@ -672,8 +675,195 @@ def refresh_features_file(env, session_id):
                 and actual["features"] == wanted["features"] and actual["plugin_version"] == wanted["plugin_version"]
                 and UPDATED_AT_RE.match(actual["updated_at"])
                 and _timestamp(now - 3600) < actual["updated_at"] <= _timestamp(now + 300)
-                and 0 <= now - os.stat(session.fs_path(path)).st_mtime < 3600):
+                and 0 <= now - os.stat(session.fs_path(path)).st_mtime < 3600
+                and _optimizations_fresh(env, session_id, now)):
             return
     except (OSError, ValueError, KeyError, TypeError):
         pass
     write_features_file(env, session_id=session_id)
+
+
+# The plugin's optimization state (ork-meter #1003, plugin contract revision
+# 9): one of these, the first that applies, written to
+# ``optimizations-claude-code.json`` for the ork-meter helper to put on the
+# usage it sends. Most active first: the global file takes the first one
+# any live session has. ``unavailable`` belongs to native tracks-only
+# clients and is never written here.
+OPTIMIZATION_STATES = ("active", "off_local", "off_policy", "not_entitled")
+# The levers that reduce what a session sends (the savings the state
+# qualifies). ``haiku_agents`` (agent files that load with the plugin) and
+# ``audit`` (a command the person runs) are not: no mode or switch stops them.
+REDUCING_FEATURES = AUTOMATIC_FEATURES
+OPTIMIZATIONS_CLIENT = "claude-code"
+OPTIMIZATIONS_FILE = "optimizations-%s.json" % OPTIMIZATIONS_CLIENT
+SESSION_OPTIMIZATIONS_DIR = "session-optimizations"   # each session's own state, keyed as session-features/
+
+
+def optimizations(env):
+    """The optimization state of ``env``, the first that applies:
+
+    * ``not_entitled``: the gate (``gate``, hooks/lib/entitlement.py
+      ``resolve``) is not ENTITLED: not connected, a policy that does not
+      verify or has expired, or no entitlement;
+    * ``off_policy``: entitled, but the governing signed policy turns no
+      reducing lever (``REDUCING_FEATURES``) on;
+    * ``off_local``: the policy turns one on, but this computer turned them
+      all off: ``ORK_METER_MODE`` off or shadow (``enabled`` then answers
+      off for every one), an opt-out or a project setting for each lever the
+      policy enabled, or the reducer circuit quarantined them;
+    * ``active``: at least one reducing lever is on.
+
+    ``env`` is the session's effective environment, as ``gate``, the pin
+    (hooks/lib/policy.py) and the circuit left it, so the state is what the
+    session's levers do. An environment no gate has seen is gated here.
+    MCP optimizations are the ``trim.record_handles`` switch inside ``trim``,
+    not a lever of their own, so they never decide the state alone. Pure but
+    for that gate; never raises on a gated environment."""
+    if getattr(env, "entitlement", None) is None:
+        env = gate(env)
+    if env.entitlement != entitlement.ENTITLED:
+        return "not_entitled"
+    policy = getattr(env, "policy", None)
+    granted = [f for f in REDUCING_FEATURES if policy is None or policy_allows(policy, f)]
+    if not granted:
+        return "off_policy"
+    return "active" if any(enabled(env, f) for f in granted) else "off_local"
+
+
+def _go_absolute(path, windows):
+    """Go's ``filepath.IsAbs``: on Windows a drive letter and a separator
+    (``C:\\x``, ``C:/x``) or a UNC path (``\\\\host\\share``); a rooted
+    ``\\x`` or a drive-relative ``C:x`` is not absolute there."""
+    if not windows:
+        return path.startswith("/")
+    if len(path) >= 3 and path[0] in "\\/" and path[1] in "\\/" and path[2] not in "\\/":
+        return True
+    return len(path) >= 3 and path[0].isascii() and path[0].isalpha() and path[1] == ":" and path[2] in "\\/"
+
+
+def reader_state_dir(env=None, windows=None):
+    """The directory the helper reads plugin state from, resolved exactly as
+    ork-meter ``internal/pluginstate.DefaultPath`` resolves it:
+    ``$XDG_STATE_HOME/ork-meter`` when that is set and absolute (by Go's
+    rule for the platform, ``_go_absolute``), else ``<home>/.local/state/
+    ork-meter``, where home is Go's ``os.UserHomeDir``: ``USERPROFILE`` on
+    Windows, ``HOME`` elsewhere (macOS included). None where the reader has
+    no path either (that variable empty). Nothing is created."""
+    env = os.environ if env is None else env
+    windows = os.name == "nt" if windows is None else windows
+    join = (ntpath if windows else posixpath).join
+    base = env.get("XDG_STATE_HOME") or ""
+    if not _go_absolute(base, windows):
+        home = env.get("USERPROFILE" if windows else "HOME") or ""
+        if not home:
+            return None
+        base = join(home, ".local", "state")
+    return join(base, "ork-meter")
+
+
+def optimizations_path(env=None):
+    """``optimizations-claude-code.json`` in ``reader_state_dir``, or None."""
+    directory = reader_state_dir(env)
+    return None if directory is None else os.path.join(directory, OPTIMIZATIONS_FILE)
+
+
+def optimizations_payload(state, env=None, plugin_root=None, now=None):
+    """The file's whole content: exactly these four keys, compact."""
+    if state not in OPTIMIZATION_STATES:
+        raise ValueError("unknown optimization state")
+    payload = {"client": OPTIMIZATIONS_CLIENT, "optimizations": state,
+               "plugin_version": plugin_version(env, plugin_root),
+               "updated_at": _timestamp(time.time() if now is None else now)}
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+    if len(text.encode("utf-8")) > FEATURES_FILE_MAX_BYTES:
+        raise ValueError("optimization state over its size bound")
+    return text
+
+
+def _read_state(path):
+    """The state in an optimizations file of ours, or None."""
+    try:
+        value = json.loads(session.read_bounded(session.fs_path(path), FEATURES_FILE_MAX_BYTES, follow=False))
+        state = value["optimizations"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return state if state in OPTIMIZATION_STATES else None
+
+
+def _session_optimizations_path(env, session_id):
+    return os.path.join(state_dir(env), SESSION_OPTIMIZATIONS_DIR, _session_key(session_id) + ".json")
+
+
+def live_optimizations(env=None, now=None):
+    """The states of the live sessions, by the rule ``live_feature_sets``
+    uses: written within ``LIVE_SECONDS`` and not ended. Old files go."""
+    env = os.environ if env is None else env
+    now = time.time() if now is None else now
+    base = state_dir(env)
+    ended = {name for name, _ in _scan(os.path.join(base, ENDED_DIR), now)}
+    states = []
+    for name, age in _scan(os.path.join(base, SESSION_OPTIMIZATIONS_DIR), now):
+        if name.endswith(".json") and age <= LIVE_SECONDS and name[:-5] not in ended:
+            state = _read_state(os.path.join(base, SESSION_OPTIMIZATIONS_DIR, name))
+            if state is not None:
+                states.append(state)
+    return states
+
+
+def write_optimizations_file(env=None, plugin_root=None, session_id=None, ended=False):
+    """Publish ``env``'s optimization state: the session's own file (with
+    ``session_id``), and ``optimizations-claude-code.json`` for the helper,
+    owner-only and written atomically (``session.write_private``). The
+    global state is the most active one (``OPTIMIZATION_STATES`` order) of
+    the live sessions, this one included unless ``ended``: usage is put
+    down as inactive only when no live session could have reduced it, so a
+    share computed over active usage stays a minimum. With no live session
+    it is ``env``'s own. Returns the path written, or None when the reader
+    has no path. Raises on a failed write (``publish_optimizations`` does not)."""
+    env = os.environ if env is None else env
+    path = optimizations_path(env)
+    own = optimizations(env)
+    if session_id is not None:
+        session.write_private(_session_optimizations_path(env, session_id),
+                              optimizations_payload(own, env, plugin_root))
+    if path is None:
+        return None
+    session.private_dir(os.path.dirname(path))
+    with session._lock(path + ".lock"):
+        states = live_optimizations(env)
+        if session_id is None or not ended:
+            states.append(own)
+        state = min(states, key=OPTIMIZATION_STATES.index) if states else own
+        session.write_private(path, optimizations_payload(state, env, plugin_root))
+    return path
+
+
+def publish_optimizations(env=None, plugin_root=None, session_id=None, ended=False):
+    """``write_optimizations_file`` for a hook: any failure is swallowed, so
+    the state file never costs a hook its work or its reply. The helper
+    reads no state from a file it cannot trust or that is a day old."""
+    try:
+        return write_optimizations_file(env, plugin_root, session_id, ended)
+    except Exception:
+        return None
+
+
+def _optimizations_fresh(env, session_id, now):
+    """True when the session's optimization state is published as it is now
+    and both files were written within the hour, so ``refresh_features_file``
+    may skip; False on any doubt."""
+    try:
+        path = optimizations_path(env)
+        if path is None:
+            return True   # nowhere the helper reads: nothing to publish
+        own = _session_optimizations_path(env, session_id)
+        state = optimizations(env)
+        if _read_state(own) != state:
+            return False
+        # The global state is the most active live one, so never less active than this session's.
+        published = _read_state(path)
+        if published is None or OPTIMIZATION_STATES.index(published) > OPTIMIZATION_STATES.index(state):
+            return False
+        return all(0 <= now - os.stat(session.fs_path(each)).st_mtime < 3600 for each in (own, path))
+    except Exception:
+        return False
