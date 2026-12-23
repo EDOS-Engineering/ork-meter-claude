@@ -568,6 +568,9 @@ class FeaturesFreshness(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.env = {"XDG_STATE_HOME": self.temporary.name, "HOME": self.temporary.name, "CLAUDE_PLUGIN_ROOT": str(ROOT)}
+        # The optimization state (#1003) published and fresh, so only the lever file decides here;
+        # tests/optimizations_state_regressions.py covers the state's own refresh.
+        features.write_optimizations_file(self.env, session_id="fresh-session")
 
     def test_refresh_decision_unchanged(self):
         import json
