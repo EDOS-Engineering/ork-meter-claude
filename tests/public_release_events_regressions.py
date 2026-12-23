@@ -230,6 +230,23 @@ class Wiring(unittest.TestCase):
                 self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", job(text, gated))
         self.assertIn("environment: production", job(text, "publish"))
 
+    def test_every_job_that_reads_the_app_key_runs_in_the_production_environment(self):
+        # The key is an environment secret: a job outside the environment gets
+        # an empty value and cannot mint a token.
+        readers = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            jobs = text[text.index("\njobs:\n") + len("\njobs:\n"):]
+            self.assertNotIn("ORK_GITHUB_APP_PRIVATE_KEY_PEM", text[:text.index("\njobs:\n")], path.name)
+            for name in re.findall(r"^  ([a-z][a-z0-9-]*):\n", jobs, re.M):
+                body = job(text, name)
+                if "secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM" in body:
+                    readers.append(f"{path.name}:{name}")
+                    with self.subTest(workflow=path.name, job=name):
+                        self.assertRegex(body, r"(?m)^    environment: production$")
+        self.assertEqual(readers, ["package-runtime.yml:package", "public-sync.yml:sync",
+                                   "publish-release.yml:point-marketplace", "publish-release.yml:release-pages"])
+
     def test_publish_release_starts_the_site_release_sync_with_an_actions_only_token(self):
         pages = job(read("publish-release.yml"), "release-pages")
         self.assertIn("needs: publish", pages)
