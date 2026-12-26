@@ -197,6 +197,23 @@ class Wiring(unittest.TestCase):
                 self.assertIn("repositories: ${{ github.event.repository.name }}", mint)
                 self.assertIn("owner: ${{ github.repository_owner }}", mint)
 
+    def test_every_job_that_mints_an_app_token_runs_in_an_environment(self):
+        jobs = {
+            ("public-sync.yml", "sync"): "release-app",
+            ("publish-release.yml", "point-marketplace"): "release-app",
+            ("publish-release.yml", "release-pages"): "release-app",
+            ("package-runtime.yml", "package"): "production",
+        }
+        minted = 0
+        for (name, job_name), environment in jobs.items():
+            body = job(read(name), job_name)
+            minted += body.count("secrets.EDOS_RELEASE_APP_PRIVATE_KEY")
+            self.assertRegex(body, r"(?m)^    environment: %s\b" % environment, job_name)
+            self.assertRegex(body, r"(?m)^    if: .*github\.ref == 'refs/heads/main'", job_name)
+        everywhere = sum(path.read_text(encoding="utf-8").count("secrets.EDOS_RELEASE_APP_PRIVATE_KEY")
+                         for path in WORKFLOWS.glob("*.yml"))
+        self.assertEqual(minted, everywhere)
+
     def test_public_sync_checks_out_with_the_app_token_and_may_push_workflows(self):
         text = read("public-sync.yml")
         self.assertIn("token: ${{ steps.app.outputs.token }}", step(text, "Check out main"))

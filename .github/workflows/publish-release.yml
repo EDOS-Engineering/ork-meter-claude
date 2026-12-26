@@ -437,6 +437,7 @@ jobs:
   point-marketplace:
     needs: publish
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: release-app # holds the App key
     name: open the pull request pointing the marketplace at v${{ inputs.plugin_version }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -452,8 +453,8 @@ jobs:
         id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
-          app-id: ${{ vars.ORK_GITHUB_APP_ID }}
-          private-key: ${{ secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM }}
+          app-id: ${{ vars.EDOS_RELEASE_APP_ID }}
+          private-key: ${{ secrets.EDOS_RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
@@ -549,6 +550,7 @@ jobs:
   release-pages:
     needs: publish
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: release-app # holds the App key
     name: start the site's plugin release sync
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -558,8 +560,8 @@ jobs:
         id: site
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
-          app-id: ${{ vars.ORK_GITHUB_APP_ID }}
-          private-key: ${{ secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM }}
+          app-id: ${{ vars.EDOS_RELEASE_APP_ID }}
+          private-key: ${{ secrets.EDOS_RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ork-meter
           permission-actions: write

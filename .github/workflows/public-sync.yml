@@ -37,6 +37,8 @@ concurrency:
 
 jobs:
   sync:
+    if: github.ref == 'refs/heads/main'
+    environment: release-app # holds the App key
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -76,8 +78,8 @@ jobs:
         if: steps.needed.outputs.run == 'true'
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
-          app-id: ${{ vars.ORK_GITHUB_APP_ID }}
-          private-key: ${{ secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM }}
+          app-id: ${{ vars.EDOS_RELEASE_APP_ID }}
+          private-key: ${{ secrets.EDOS_RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write

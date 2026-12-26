@@ -130,7 +130,8 @@ starts the next by an event; nothing polls:
 6. **A person** queues the marketplace pull request.
 
 Every pull request in this chain is opened with a GitHub App token
-(`vars.ORK_GITHUB_APP_ID`, `secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM`), limited
+(`vars.EDOS_RELEASE_APP_ID`, and `secrets.EDOS_RELEASE_APP_PRIVATE_KEY` from
+the job's environment, `release-app` or `production`), limited
 to this repository and to contents and pull requests (public-sync also gets
 workflows, because `.github/workflows` is a mirrored path). GitHub starts no
 workflow for events made with `GITHUB_TOKEN`, so a pull request opened with it
