@@ -38,11 +38,13 @@ concurrency:
 jobs:
   sync:
     if: github.ref == 'refs/heads/main'
-    environment: release-app # holds the App key
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: read # the App token below pushes the branch and opens the pull request
+      contents: read # the propose job pushes the branch and opens the pull request
+    outputs:
+      proposed: ${{ steps.commit.outputs.proposed }}
+      private_sha: ${{ steps.commit.outputs.private_sha }}
     env:
       VERSION: ${{ inputs.version }}
       PRIVATE_REPOSITORY: EDOS-Engineering/claude-plugin
@@ -70,29 +72,12 @@ jobs:
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
-      # The sync pull request is opened with this token so that GitHub starts its
-      # CI. Workflows: .github/workflows is a mirrored path, so a sync may carry a
-      # workflow file, and pushing one needs that permission.
-      - name: Mint a token for this repository
-        id: app
-        if: steps.needed.outputs.run == 'true'
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ vars.EDOS_RELEASE_APP_ID }}
-          private-key: ${{ secrets.EDOS_RELEASE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
       - name: Check out main
         if: steps.needed.outputs.run == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
           path: public
-          token: ${{ steps.app.outputs.token }}
-          persist-credentials: true
+          persist-credentials: false
       - name: Check out the released private tree
         if: steps.needed.outputs.run == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -155,33 +140,21 @@ jobs:
           claude plugin validate --strict .claude-plugin/plugin.json
           claude plugin validate --strict .claude-plugin/marketplace.json
           bash tests/run.sh
-      - name: Open the sync pull request
+      # The synced tree, for the propose job. This job runs other people's
+      # packages, so it never holds a token that can push.
+      - name: Make the sync commit
+        id: commit
         if: steps.needed.outputs.run == 'true' && env.NOTHING_TO_SYNC != '1'
         working-directory: public
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          DISPATCHER: ${{ github.actor }}
         run: |
           set -euo pipefail
-          branch="sync/$VERSION"
-          user_id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
+          mkdir "$RUNNER_TEMP/release"
+          git config user.name public-sync
+          git config user.email public-sync@localhost
+          git checkout -q -b "sync/$VERSION" "$GITHUB_SHA"
           git add -A
-          git commit -q -F - <<EOF
-          sync: $VERSION from ${PRIVATE_SHA:0:12}
-
-          Forward-synced from the private release v$VERSION by public-sync.
-
-          Dispatched-By: $DISPATCHER
-          Agent: public-sync
-          Agent-Version: github-actions
-          Model: none
-          EOF
-          # A new branch only: never main, never a tag.
-          git push origin "HEAD:refs/heads/$branch"
+          git commit -q -m "sync: $VERSION"
+          git bundle create "$RUNNER_TEMP/release/commit.bundle" "$GITHUB_SHA..refs/heads/sync/$VERSION"
           {
             echo "Forward sync of the private release **v$VERSION** (private commit \`$PRIVATE_SHA\`)."
             echo
@@ -191,6 +164,78 @@ jobs:
             echo "Validated with \`claude plugin validate --strict\` and \`tests/run.sh\` in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
             echo
             echo "Queue it when \`ci-gate\` is green. Its merge starts package-runtime, which opens the release pull request (docs/release.md, \"Syncing from development\")."
-          } > "$RUNNER_TEMP/pr-body"
+          } > "$RUNNER_TEMP/release/pr-body"
+          echo "proposed=true" >> "$GITHUB_OUTPUT"
+          echo "private_sha=$PRIVATE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Hand the commit to the propose job
+        if: steps.commit.outputs.proposed == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sync-commit
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that signs in as the release App. It runs no code from the
+  # synced tree: it commits that tree as the App and opens the pull request.
+  propose:
+    needs: sync
+    if: github.ref == 'refs/heads/main' && needs.sync.outputs.proposed == 'true'
+    environment: release-app # the release App trusts only this environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the App token below pushes the branch and opens the pull request
+      id-token: write # lets GitHub sign this job in as the release App; no key is stored
+    env:
+      VERSION: ${{ inputs.version }}
+      PRIVATE_SHA: ${{ needs.sync.outputs.private_sha }}
+    steps:
+      # The sync pull request is opened with this token so that GitHub starts its
+      # CI. Workflows: .github/workflows is a mirrored path, so a sync may carry a
+      # workflow file, and pushing one needs that permission.
+      - name: Mint a token for this repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.EDOS_RELEASE_APP_CLIENT_ID }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # .github/workflows is a mirrored path
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: sync-commit
+          path: ${{ runner.temp }}/release
+      - name: Open the sync pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          DISPATCHER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PRIVATE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::malformed version or commit"; exit 1; }
+          branch="sync/$VERSION"
+          git -c fetch.fsckObjects=true fetch -q "$RUNNER_TEMP/release/commit.bundle" "refs/heads/$branch:refs/handover/sync"
+          user_id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          # Only the tree is taken over: author, message and parent are set here.
+          commit=$(git commit-tree "refs/handover/sync^{tree}" -p "$GITHUB_SHA" <<EOF
+          sync: $VERSION from ${PRIVATE_SHA:0:12}
+
+          Dispatched-By: $DISPATCHER
+          Agent: public-sync
+          Agent-Version: github-actions
+          Model: none
+          EOF
+          )
+          # A new branch only: never main, never a tag.
+          git push origin "$commit:refs/heads/$branch"
           gh pr create --base main --head "$branch" \
-            --title "sync: $VERSION from ${PRIVATE_SHA:0:12}" --body-file "$RUNNER_TEMP/pr-body"
+            --title "sync: $VERSION from ${PRIVATE_SHA:0:12}" --body-file "$RUNNER_TEMP/release/pr-body"
