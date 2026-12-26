@@ -173,6 +173,27 @@ class StepScripts(unittest.TestCase):
                 self.assertEqual(self.sync(main), "false")
 
 
+def app_key_jobs(folder):
+    """{(workflow, job): (environment, repositories, permissions)} for every job that reads the App key."""
+    found = {}
+    for path in sorted(folder.glob("*.y*ml")):
+        text = path.read_text(encoding="utf-8")
+        jobs = text[text.index("\njobs:\n") + 7:]
+        for name, body in re.findall(r"(?ms)^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", jobs):
+            if "EDOS_RELEASE_APP_PRIVATE_KEY" not in body:
+                continue
+            environment = re.search(r"(?m)^    environment: ([\w-]+)(?: +#.*)?$", body)
+            condition = re.search(r"(?m)^    if: (.*)$", body)
+            found[path.name, name] = (
+                environment and environment[1],
+                bool(condition) and "||" not in condition[1]
+                and "github.ref == 'refs/heads/main'" in condition[1].split(" && "),
+                re.findall(r"(?m)^          repositories: (.*)$", body),
+                sorted(re.findall(r"(?m)^          permission-([\w-]+: \w+)", body)),
+            )
+    return found
+
+
 class Wiring(unittest.TestCase):
     def test_only_ci_runs_on_a_schedule(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -197,22 +218,27 @@ class Wiring(unittest.TestCase):
                 self.assertIn("repositories: ${{ github.event.repository.name }}", mint)
                 self.assertIn("owner: ${{ github.repository_owner }}", mint)
 
-    def test_every_job_that_mints_an_app_token_runs_in_an_environment(self):
-        jobs = {
-            ("public-sync.yml", "sync"): "release-app",
-            ("publish-release.yml", "point-marketplace"): "release-app",
-            ("publish-release.yml", "release-pages"): "release-app",
-            ("package-runtime.yml", "package"): "production",
-        }
-        minted = 0
-        for (name, job_name), environment in jobs.items():
-            body = job(read(name), job_name)
-            minted += body.count("secrets.EDOS_RELEASE_APP_PRIVATE_KEY")
-            self.assertRegex(body, r"(?m)^    environment: %s\b" % environment, job_name)
-            self.assertRegex(body, r"(?m)^    if: .*github\.ref == 'refs/heads/main'", job_name)
-        everywhere = sum(path.read_text(encoding="utf-8").count("secrets.EDOS_RELEASE_APP_PRIVATE_KEY")
-                         for path in WORKFLOWS.glob("*.yml"))
-        self.assertEqual(minted, everywhere)
+    def test_each_job_with_the_app_key_checks_main_and_asks_for_the_smallest_token(self):
+        own = "${{ github.event.repository.name }}"
+        self.assertEqual(app_key_jobs(WORKFLOWS), {
+            ("public-sync.yml", "sync"): ("release-app", True, [own], ["contents: write", "pull-requests: write", "workflows: write"]),
+            ("publish-release.yml", "point-marketplace"): ("release-app", True, [own], ["contents: write", "pull-requests: write"]),
+            ("publish-release.yml", "release-pages"): ("release-app", True, ["ork-meter"], ["actions: write"]),
+            ("package-runtime.yml", "package"): ("production", True, [own], ["contents: write", "pull-requests: write"]),
+        })
+
+    def test_the_app_key_is_read_once_per_job_and_never_after_an_untrusted_event(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name):
+                self.assertNotIn("ORK_GITHUB_APP", text)
+                keys = text.count("EDOS_RELEASE_APP_PRIVATE_KEY")
+                self.assertEqual(text.count("private-key: ${{ secrets.EDOS_RELEASE_APP_PRIVATE_KEY }}"), keys)
+                self.assertEqual(sum(name == path.name for name, _ in app_key_jobs(WORKFLOWS)), keys)
+                self.assertNotIn("secrets: inherit", text)
+                self.assertNotIn("toJSON(secrets)", text)
+                if re.search(r"(?m)^    environment:", text):
+                    self.assertNotRegex(text, r"\b(pull_request_target|workflow_run)\b")
 
     def test_public_sync_checks_out_with_the_app_token_and_may_push_workflows(self):
         text = read("public-sync.yml")
