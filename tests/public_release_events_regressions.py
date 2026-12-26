@@ -318,6 +318,8 @@ class HandOver(unittest.TestCase):
         self.base = Path(temp.name)
         (self.base / "gh").write_text('#!/bin/sh\necho "$@" >> "$GH_LOG"\necho 7\n')
         (self.base / "gh").chmod(0o755)
+        # Background maintenance would still write to .git while the cleanup deletes it.
+        (self.base / "gitconfig").write_text("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
         self.git("init", "-q", "--bare", "-b", "main", "origin.git", cwd=self.base)
         self.build = self.clone("build")
         for name, text in dict.fromkeys(list(self.FILES) + ["README.md"], "old").items():
@@ -327,7 +329,8 @@ class HandOver(unittest.TestCase):
         self.sha = self.git("rev-parse", "HEAD", cwd=self.build)
 
     def git(self, *args, cwd):
-        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                              env=dict(os.environ, GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"))).stdout.strip()
 
     def clone(self, name, *args):
         self.git("clone", "-q", *args, (self.base / "origin.git").as_uri(), name, cwd=self.base)
@@ -347,7 +350,7 @@ class HandOver(unittest.TestCase):
         env = dict(os.environ, PATH=f"{self.base}{os.pathsep}{os.environ['PATH']}", GH_LOG=str(self.base / "gh.log"), GH_TOKEN="app-token",
                    RUNNER_TEMP=str(temp), GITHUB_SHA=self.sha, GITHUB_REF_NAME="main", GITHUB_RUN_ID="1", GITHUB_SERVER_URL="https://github.com",
                    GITHUB_REPOSITORY="o/r", GITHUB_STEP_SUMMARY=str(self.base / "summary"), GITHUB_OUTPUT=str(self.base / "output"), DISPATCHER="someone",
-                   APP_SLUG="release-app", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{(self.base / 'origin.git').as_uri()}.insteadOf",
+                   APP_SLUG="release-app", GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{(self.base / 'origin.git').as_uri()}.insteadOf",
                    GIT_CONFIG_VALUE_0="https://x-access-token:app-token@github.com/o/r.git", **env)
         return subprocess.run(["bash", "-c", step_script(read(workflow), name)], cwd=tree, env=env, capture_output=True, text=True)
 
