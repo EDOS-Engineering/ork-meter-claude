@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import ROOT, load  # noqa: E402  (scrubs ORK_METER_*)
 
 WORKFLOWS = ROOT / ".github/workflows"
-APP_TOKEN = "actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2"
+APP_TOKEN = "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0"
 
 
 def read(name):
@@ -173,6 +173,39 @@ class StepScripts(unittest.TestCase):
                 self.assertEqual(self.sync(main), "false")
 
 
+def app_jobs(folder):
+    """{(workflow, job): (repositories, permissions)} for every job in the environment the release App trusts.
+
+    Every step of such a job can sign in as the App, so it may use only GitHub's
+    own actions listed here, and must check main itself."""
+    found = {}
+    allowed = {"actions/checkout", "actions/create-github-app-token", "actions/download-artifact"}
+    for path in sorted(folder.glob("*.y*ml")):
+        text = path.read_text(encoding="utf-8")
+        jobs = text[text.index("\njobs:\n") + 7:]
+        for name, body in re.findall(r"(?ms)^  ([\w-]+):[^\n]*\n(.*?)(?=^  [\w-]+:|\Z)", jobs):
+            trusted = re.search(r"(?m)^    environment: release-app\b", body)
+            assert trusted or "create-github-app-token" not in body, (path.name, name, "signs in outside release-app")
+            if not trusted:
+                continue
+            condition = re.search(r"(?m)^    if: (.*)$", body)[1]
+            assert "||" not in condition and "github.ref == 'refs/heads/main'" in condition.split(" && "), (path.name, name)
+            assert re.search(r"(?m)^      id-token: write\b", body), (path.name, name)
+            assert set(re.findall(r"uses: ([\w./-]+)@[0-9a-f]{40}\b", body)) <= allowed, (path.name, name)
+            assert body.count("uses:") == len(re.findall(r"uses: [\w./-]+@[0-9a-f]{40}\b", body)), (path.name, name)
+            assert body.count("create-github-app-token") == body.count(APP_TOKEN), (path.name, name)
+            found[path.name, name] = (
+                re.findall(r"(?m)^          repositories: (.*)$", body),
+                sorted(re.findall(r"(?m)^          permission-([\w-]+: \w+)", body)),
+            )
+    return found
+
+
+def triggers(text):
+    block = text[text.index("\non:"):text.index("\npermissions:")]
+    return set(re.findall(r"(?m)^(?:on: |  )([a-z_]+):?\b", block)) - {"on"}
+
+
 class Wiring(unittest.TestCase):
     def test_only_ci_runs_on_a_schedule(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -197,11 +230,40 @@ class Wiring(unittest.TestCase):
                 self.assertIn("repositories: ${{ github.event.repository.name }}", mint)
                 self.assertIn("owner: ${{ github.repository_owner }}", mint)
 
+    def test_only_these_jobs_sign_in_as_the_app_each_with_the_smallest_token(self):
+        own = "${{ github.event.repository.name }}"
+        self.assertEqual(app_jobs(WORKFLOWS), {
+            ("public-sync.yml", "propose"): ([own], ["contents: write", "pull-requests: write", "workflows: write"]),
+            ("publish-release.yml", "point-marketplace"): ([own], ["contents: write", "pull-requests: write"]),
+            ("publish-release.yml", "release-pages"): (["ork-meter"], ["actions: write"]),
+            ("package-runtime.yml", "propose"): ([own], ["contents: write", "pull-requests: write"]),
+            ("app-sign-in-check.yml", "refused"): ([], []),
+        })
+
+    def test_the_app_has_no_stored_key(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name):
+                for word in ("private-key:", "EDOS_RELEASE_APP_PRIVATE_KEY", "ORK_GITHUB_APP", "secrets: inherit", "toJSON(secrets)"):
+                    self.assertNotIn(word, text)
+                if re.search(r"(?m)^    environment:", text):
+                    self.assertNotRegex(text, r"\b(pull_request_target|workflow_run|issue_comment)\b")
+
+    def test_trusted_workflows_start_only_by_the_events_their_policy_names(self):
+        for name, events in {
+            "public-sync.yml": {"workflow_dispatch"},
+            "publish-release.yml": {"push", "workflow_dispatch"},
+            "package-runtime.yml": {"push", "workflow_dispatch"},
+            "app-sign-in-check.yml": {"workflow_dispatch"},
+        }.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(triggers((WORKFLOWS / name).read_text(encoding="utf-8")), events)
+
     def test_public_sync_checks_out_with_the_app_token_and_may_push_workflows(self):
         text = read("public-sync.yml")
-        self.assertIn("token: ${{ steps.app.outputs.token }}", step(text, "Check out main"))
+        self.assertIn("token: ${{ steps.app.outputs.token }}", step(job(text, "propose"), "Check out main"))
         self.assertIn("permission-workflows: write", text)
-        self.assertLess(text.index("id: needed"), text.index("id: app"))
+        self.assertNotIn("steps.app", job(text, "sync"))
 
     def test_package_runtime_pushes_the_release_branch_with_the_app_token_after_the_build(self):
         text = read("package-runtime.yml")
@@ -212,8 +274,9 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("permission-workflows", text)
         # The release commit's author is the one publish-release requires.
         commit = load(".github/scripts/check-release-commit.py")
-        self.assertIn(f'git config user.name "{commit.BOT_NAME}"', opening)
-        self.assertIn(f'git config user.email "{commit.BOT_EMAIL}"', opening)
+        making = step(text, "Make the release commit")
+        self.assertIn(f'git config user.name "{commit.BOT_NAME}"', making)
+        self.assertIn(f'git config user.email "{commit.BOT_EMAIL}"', making)
         for later in ("verify", "package"):
             self.assertIn("needs.resolve.outputs.run == 'true'", job(text, later))
         self.assertIn("concurrency:", job(text, "package"))
@@ -236,6 +299,127 @@ class Wiring(unittest.TestCase):
         self.assertIn("repositories: ork-meter\n", pages)
         self.assertEqual(re.findall(r"permission-[a-z-]+: \w+", pages), ["permission-actions: write"])
         self.assertIn('gh workflow run plugin-releases.yml -R "$GITHUB_REPOSITORY_OWNER/ork-meter" --ref main', pages)
+
+
+step_script = script
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+@unittest.skipIf(os.name == "nt", "the workflow steps run under Linux bash on ubuntu runners")
+class HandOver(unittest.TestCase):
+    """The build job hands a commit to the propose job, which trusts none of it.
+
+    Both real step scripts run here against a local repository and a fake gh."""
+    FILES = {"runtime/linux-amd64/ork-meter-plugin-runtime": "binary", "runtime/linux-amd64/SHA256": "00", ".claude-plugin/plugin.json": "{}", "runtime/THIRD_PARTY_NOTICES.txt": "notices"}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        (self.base / "gh").write_text('#!/bin/sh\necho "$@" >> "$GH_LOG"\necho 7\n')
+        (self.base / "gh").chmod(0o755)
+        # Background maintenance would still write to .git while the cleanup deletes it.
+        (self.base / "gitconfig").write_text("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
+        self.git("init", "-q", "--bare", "-b", "main", "origin.git", cwd=self.base)
+        self.build = self.clone("build")
+        for name, text in dict.fromkeys(list(self.FILES) + ["README.md"], "old").items():
+            self.write(self.build, name, text)
+        self.commit(self.build, "main")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=self.build)
+        self.sha = self.git("rev-parse", "HEAD", cwd=self.build)
+
+    def git(self, *args, cwd):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                              env=dict(os.environ, GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"))).stdout.strip()
+
+    def clone(self, name, *args):
+        self.git("clone", "-q", *args, (self.base / "origin.git").as_uri(), name, cwd=self.base)
+        return self.base / name
+
+    def write(self, tree, name, text):
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        (tree / name).write_text(text)
+
+    def commit(self, tree, message):
+        self.git("add", "-A", cwd=tree)
+        self.git("commit", "-q", "-m", message, cwd=tree)
+
+    def run_step(self, workflow, name, tree, **env):
+        temp = self.base / "temp"
+        temp.mkdir(exist_ok=True)
+        env = dict(os.environ, PATH=f"{self.base}{os.pathsep}{os.environ['PATH']}", GH_LOG=str(self.base / "gh.log"), GH_TOKEN="app-token",
+                   RUNNER_TEMP=str(temp), GITHUB_SHA=self.sha, GITHUB_REF_NAME="main", GITHUB_RUN_ID="1", GITHUB_SERVER_URL="https://github.com",
+                   GITHUB_REPOSITORY="o/r", GITHUB_STEP_SUMMARY=str(self.base / "summary"), GITHUB_OUTPUT=str(self.base / "output"), DISPATCHER="someone",
+                   APP_SLUG="release-app", GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.{(self.base / 'origin.git').as_uri()}.insteadOf",
+                   GIT_CONFIG_VALUE_0="https://x-access-token:app-token@github.com/o/r.git", **env)
+        return subprocess.run(["bash", "-c", step_script(read(workflow), name)], cwd=tree, env=env, capture_output=True, text=True)
+
+    def branches(self):
+        return self.git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=self.base / "origin.git").split()
+
+    def package(self, between=lambda: None):
+        platform = self.build / "ork-meter"
+        platform.mkdir()
+        self.git("init", "-q", cwd=platform)
+        self.git("commit", "-q", "--allow-empty", "-m", "platform", cwd=platform)
+        for name, text in self.FILES.items():
+            self.write(self.build, name, text + " new")
+        env = {"PLUGIN_VERSION": "1.2.3", "ORK_METER_REF": "v9"}
+        made = self.run_step("package-runtime.yml", "Make the release commit", self.build, **env)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual(self.branches(), ["main"])
+        between()
+        return self.run_step("package-runtime.yml", "Open the release pull request", self.clone("propose", "--depth", "1"), **env)
+
+    def rebundle(self):
+        self.git("bundle", "create", str(self.base / "temp/release/commit.bundle"), f"{self.sha}..refs/heads/package-runtime/v1.2.3", cwd=self.build)
+
+    def test_the_release_commit_arrives_unchanged(self):
+        done = self.package()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        branch = "package-runtime/v1.2.3"
+        self.assertEqual(self.branches(), ["main", branch])
+        origin = self.base / "origin.git"
+        self.assertEqual(self.git("rev-parse", branch, cwd=origin), self.git("rev-parse", "HEAD", cwd=self.build))
+        self.assertEqual(sorted(self.git("diff", "--name-only", "main", branch, cwd=origin).split()), sorted(self.FILES))
+        self.assertIn(f"pr create --base main --head {branch}", (self.base / "gh.log").read_text())
+
+    def test_a_commit_with_another_file_is_refused(self):
+        def tamper():
+            self.write(self.build, ".github/workflows/evil.yml", "on: push")
+            self.git("add", "-A", cwd=self.build)
+            self.git("commit", "-q", "--amend", "--no-edit", cwd=self.build)
+            self.rebundle()
+        done = self.package(tamper)
+        self.assertIn("may hold only the release payload; found: .github/workflows/evil.yml", done.stdout)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.branches(), ["main"])
+
+    def test_a_second_commit_is_refused(self):
+        def tamper():
+            self.git("commit", "-q", "--allow-empty", "-m", "second", cwd=self.build)
+            self.rebundle()
+        done = self.package(tamper)
+        self.assertIn("is not one commit on", done.stdout)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.branches(), ["main"])
+
+    def test_the_synced_tree_is_committed_by_the_app_on_main(self):
+        self.write(self.build, "README.md", "synced")
+        (self.build / "runtime/linux-amd64/SHA256").unlink()
+        (self.base / "temp").mkdir()
+        (self.base / "temp/sync.json").write_text(json.dumps({"changed": [{"kind": "changed", "path": "README.md"}]}))
+        made = self.run_step("public-sync.yml", "Make the sync commit", self.build, VERSION="1.2.3", PRIVATE_SHA="a" * 40)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertIn("proposed=true", (self.base / "output").read_text())
+        propose = self.clone("propose", "--depth", "1")
+        done = self.run_step("public-sync.yml", "Open the sync pull request", propose, VERSION="1.2.3", PRIVATE_SHA="a" * 40)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        origin = self.base / "origin.git"
+        self.assertEqual(self.git("rev-parse", "sync/1.2.3^", cwd=origin), self.sha)
+        self.assertEqual(self.git("rev-parse", "sync/1.2.3^{tree}", cwd=origin), self.git("rev-parse", "HEAD^{tree}", cwd=self.build))
+        self.assertEqual(self.git("show", "-s", "--format=%an|%cn|%s", "sync/1.2.3", cwd=origin), "release-app[bot]|release-app[bot]|sync: 1.2.3 from aaaaaaaaaaaa")
+        self.assertIn("Agent: public-sync", self.git("show", "-s", "--format=%b", "sync/1.2.3", cwd=origin))
 
 
 if __name__ == "__main__":

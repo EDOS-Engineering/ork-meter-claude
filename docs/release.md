@@ -129,8 +129,11 @@ starts the next by an event; nothing polls:
    the Release.
 6. **A person** queues the marketplace pull request.
 
-Every pull request in this chain is opened with a GitHub App token
-(`vars.ORK_GITHUB_APP_ID`, `secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM`), limited
+Every pull request in this chain is opened with a GitHub App token. The App has
+no stored key: GitHub signs a job in because the App trusts its workflow file, on
+`main`, in the `release-app` environment (`vars.EDOS_RELEASE_APP_CLIENT_ID`
+names the App). Builds and tests run in other jobs, which cannot sign in. The
+token is limited
 to this repository and to contents and pull requests (public-sync also gets
 workflows, because `.github/workflows` is a mirrored path). GitHub starts no
 workflow for events made with `GITHUB_TOKEN`, so a pull request opened with it

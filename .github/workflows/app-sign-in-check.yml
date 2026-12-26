@@ -1,0 +1,35 @@
+name: app-sign-in-check
+
+# Proves that the release App refuses a workflow it does not trust. The App has
+# no stored key: it trusts a short list of workflow files, and this file is not
+# on it. The job asks to sign in exactly as a trusted job would, and passes only
+# if GitHub answers 401. It gets no token, so it can change nothing. Run it from
+# main after the App's trust policies change.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  refused:
+    if: github.ref == 'refs/heads/main'
+    environment: release-app
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write # ask to sign in as the release App
+    steps:
+      - name: Require GitHub to refuse this workflow
+        env:
+          CLIENT_ID: ${{ vars.EDOS_RELEASE_APP_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLIENT_ID" ] || { echo "::error::EDOS_RELEASE_APP_CLIENT_ID is not set"; exit 1; }
+          identity=$(curl -sS --fail -G -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            --data-urlencode "audience=$GITHUB_SERVER_URL/login/oauth" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value)
+          echo "::add-mask::$identity"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $identity" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/installation?client_id=$CLIENT_ID")
+          [ "$status" = 401 ] || { echo "::error::expected GitHub to refuse with 401, got $status"; exit 1; }
+          echo "GitHub refused this workflow (401), as it must." | tee -a "$GITHUB_STEP_SUMMARY"

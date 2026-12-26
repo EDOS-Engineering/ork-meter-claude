@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: read # the App token pushes package-runtime/v<version> and opens the pull request; never main, never a tag
+      contents: read # the propose job pushes the branch and opens the pull request
       id-token: write # sign the build provenance attestation of each runtime binary
       attestations: write # store that attestation on this repository
     env:
@@ -220,29 +220,18 @@ jobs:
           echo "$output"
           printf '%s' "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "state" in d, d'
 
-      # GitHub starts no workflow for GITHUB_TOKEN events, so the release pull
-      # request is opened with an App token, limited to this repository, for its
-      # CI to start. The release commit holds runtime/ and plugin.json only.
-      - name: Mint a token for this repository
-        id: app
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
-        with:
-          app-id: ${{ vars.ORK_GITHUB_APP_ID }}
-          private-key: ${{ secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Open the release pull request
+      # The release commit and the pull request's text, for the propose job. This
+      # job runs a build, so it never holds a token that can push.
+      - name: Make the release commit
         env:
           DISPATCHER: ${{ github.actor }}
-          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           source_commit=$(git rev-parse HEAD)
           runtime_commit=$(git -C ork-meter rev-parse HEAD)
           branch="package-runtime/v$PLUGIN_VERSION"
+          out="$RUNNER_TEMP/release"
+          mkdir "$out"
           rm -rf ork-meter # never part of the release commit
           # The release commit keeps the author check-release-commit.py requires;
           # the App token only pushes the branch and opens the pull request.
@@ -278,10 +267,7 @@ jobs:
           } > "$RUNNER_TEMP/commit-message"
           git commit -q -F "$RUNNER_TEMP/commit-message"
           git show --stat --format=fuller HEAD
-          # A new branch only: no force, so an existing branch is never replaced.
-          # Pushed with the App token: the empty extraheader drops the checkout's
-          # GITHUB_TOKEN, which never held the App token during the build.
-          git -c http.https://github.com/.extraheader= push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+          git bundle create "$out/commit.bundle" "$source_commit..refs/heads/$branch"
           {
             echo "## What and why"
             echo
@@ -304,22 +290,91 @@ jobs:
             echo "\`git tag -s v$PLUGIN_VERSION <merged-commit> -m \"Ork Meter plugin $PLUGIN_VERSION (runtime from ork-meter $ORK_METER_REF)\"\`"
             echo
             echo "Pushing that tag starts publish-release, which waits for production approval and creates the GitHub Release with the downloadable assets (docs/release.md, \"Publishing the GitHub Release\")."
-          } > "$RUNNER_TEMP/pr-body"
-          url=$(gh pr create --base main --head "$branch" \
-            --title "release: plugin $PLUGIN_VERSION with runtime from ork-meter $ORK_METER_REF" \
-            --body-file "$RUNNER_TEMP/pr-body")
+          } > "$out/pr-body"
           {
-            echo "## Ork Meter plugin $PLUGIN_VERSION: release pull request opened"
+            echo "## Ork Meter plugin $PLUGIN_VERSION: release commit"
             echo
-            echo "- pull request: $url"
-            echo "- branch: \`$branch\` at $(git rev-parse HEAD)"
             echo "- plugin source: $source_commit (${GITHUB_REF_NAME})"
             echo "- runtime: ork-meter $ORK_METER_REF ($runtime_commit)"
-            echo "- next: review and merge it through the merge queue, then sign and push a tag \`v$PLUGIN_VERSION\` on the merged commit (\`git tag -s\`); the push starts publish-release (docs/release.md)"
             echo
             echo "| target | SHA256 |"
             echo "|---|---|"
             for d in runtime/*/; do
               echo "| ${d#runtime/} | \`$(cat "${d}SHA256")\` |"
             done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand the commit to the propose job
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that signs in as the release App. It runs no code from the
+  # build: it checks the commit, pushes it and opens the pull request.
+  propose:
+    needs: [resolve, package]
+    if: github.ref == 'refs/heads/main'
+    environment: release-app # the release App trusts only this environment
+    name: open the release pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the App token below pushes package-runtime/v<version> and opens the pull request; never main, never a tag
+      id-token: write # lets GitHub sign this job in as the release App; no key is stored
+    env:
+      ORK_METER_REF: ${{ needs.resolve.outputs.ork_meter_ref }}
+      PLUGIN_VERSION: ${{ needs.resolve.outputs.plugin_version }}
+    steps:
+      - name: Check out the commit this run started from
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/release
+
+      # GitHub starts no workflow for GITHUB_TOKEN events, so the release pull
+      # request is opened with an App token, limited to this repository, for its
+      # CI to start. The release commit holds runtime/ and plugin.json only.
+      - name: Mint a token for this repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.EDOS_RELEASE_APP_CLIENT_ID }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open the release pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          branch="package-runtime/v$PLUGIN_VERSION"
+          git -c fetch.fsckObjects=true fetch -q "$RUNNER_TEMP/release/commit.bundle" "refs/heads/$branch:refs/heads/$branch"
+          # Exactly one commit, on the commit this run started from, with only the payload.
+          if [ "$(git rev-parse "$branch^@")" != "$GITHUB_SHA" ]; then
+            echo "::error::the release commit is not one commit on $GITHUB_SHA"; exit 1
+          fi
+          unexpected=$(git diff --name-only --no-renames "$GITHUB_SHA" "$branch" | grep -Ev '^(runtime/(darwin|linux|windows)-(amd64|arm64)/(ork-meter-plugin-runtime(\.exe)?|SHA256)|runtime/THIRD_PARTY_NOTICES\.txt|\.claude-plugin/plugin\.json)$' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::the release commit may hold only the release payload; found: $unexpected"; exit 1
+          fi
+          # A new branch only: no force, so an existing branch is never replaced.
+          # Pushed with the App token: the empty extraheader drops the checkout's
+          # GITHUB_TOKEN.
+          git -c http.https://github.com/.extraheader= push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/heads/$branch:refs/heads/$branch"
+          url=$(gh pr create --base main --head "$branch" \
+            --title "release: plugin $PLUGIN_VERSION with runtime from ork-meter $ORK_METER_REF" \
+            --body-file "$RUNNER_TEMP/release/pr-body")
+          {
+            echo "## Ork Meter plugin $PLUGIN_VERSION: release pull request opened"
+            echo
+            echo "- pull request: $url"
+            echo "- branch: \`$branch\` at $(git rev-parse "$branch")"
+            echo "- next: review and merge it through the merge queue, then sign and push a tag \`v$PLUGIN_VERSION\` on the merged commit (\`git tag -s\`); the push starts publish-release (docs/release.md)"
           } >> "$GITHUB_STEP_SUMMARY"
