@@ -96,7 +96,8 @@ starts the next by an event; nothing polls:
 1. The private repository's `deliver-release.py` ends, once orkmeter.com serves
    the release it uploaded, by dispatching **public-sync** here with `version`,
    under the operator's `gh` identity. A failed delivery starts nothing.
-2. **public-sync** does nothing if `main` already carries that version or a
+2. **public-sync** waits for `production` approval (its job reads the App key,
+   also when it then finds nothing to do). It does nothing if `main` already carries that version or a
    later one (delivering an earlier release is the private rollback, and must
    not propose a downgrade here) or if `sync/<version>` exists. Otherwise it
    checks out the private repository at `v<version>` (read-only,
@@ -123,11 +124,18 @@ starts the next by an event; nothing polls:
    `v<version>` on the merged commit ("Cutting a release", step 10).
 5. The tag push starts **publish-release**, which dispatches itself on `main`
    for that version (the `production` environment admits only `main`) unless
-   the Release is already published. That run waits for `production` approval,
-   publishes the GitHub Release, opens the marketplace pull request, and starts
-   ork-meter's `plugin-releases` workflow so the site's version pages pick up
-   the Release.
+   the Release is already published. That run waits for `production` approval
+   and publishes the GitHub Release. Its two last jobs then wait for a second
+   `production` approval, which a reviewer gives for both at once: one opens
+   the marketplace pull request, the other starts ork-meter's
+   `plugin-releases` workflow so the site's version pages pick up the Release.
 6. **A person** queues the marketplace pull request.
+
+Every job that reads the App key runs in the `production` environment
+(`public-sync`'s `sync`, `package-runtime`'s `package`, and
+`publish-release`'s `point-marketplace` and `release-pages`), so the key can be
+an environment secret: it is readable from `main` only, after a reviewer
+approves the run. A test keeps that true for every job that reads it.
 
 Every pull request in this chain is opened with a GitHub App token
 (`vars.ORK_GITHUB_APP_ID`, `secrets.ORK_GITHUB_APP_PRIVATE_KEY_PEM`), limited

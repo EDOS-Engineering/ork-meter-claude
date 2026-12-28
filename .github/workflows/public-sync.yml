@@ -37,6 +37,9 @@ concurrency:
 
 jobs:
   sync:
+    # This job reads the App key, so it runs in the protected environment: from
+    # `main` only, after a reviewer approves the run.
+    environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

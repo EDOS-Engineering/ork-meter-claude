@@ -437,6 +437,9 @@ jobs:
   point-marketplace:
     needs: publish
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    # This job reads the App key, so it runs in the protected environment and
+    # waits for its own approval after `publish`.
+    environment: production
     name: open the pull request pointing the marketplace at v${{ inputs.plugin_version }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -549,6 +552,9 @@ jobs:
   release-pages:
     needs: publish
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    # This job reads the App key, so it runs in the protected environment and
+    # waits for its own approval after `publish`.
+    environment: production
     name: start the site's plugin release sync
     runs-on: ubuntu-latest
     timeout-minutes: 5
